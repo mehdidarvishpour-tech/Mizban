@@ -1,0 +1,310 @@
+import { useRef, useState } from 'react';
+import { Download, Plus, Printer, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { useRestaurant } from '../context/RestaurantContext';
+import type { PrintStation } from '../types/restaurant';
+
+export function SettingsView() {
+  const {
+    db,
+    updateSettings,
+    upsertStation,
+    deleteStation,
+    sendTestPrint,
+    exportBackupJson,
+    importBackupJson,
+    resetDemoData,
+  } = useRestaurant();
+
+  const [form, setForm] = useState(db.settings);
+  const [newStationName, setNewStationName] = useState('');
+  const [newStationRole, setNewStationRole] = useState<PrintStation['role']>('custom');
+  const [newStationConn, setNewStationConn] = useState<PrintStation['connection']>('lan');
+  const [newStationAddr, setNewStationAddr] = useState('192.168.1.30:9100');
+  const [newStationWidth, setNewStationWidth] = useState<'80mm' | '58mm'>('80mm');
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const handleSaveSettings = () => {
+    updateSettings(form);
+  };
+
+  const handleAddStation = () => {
+    if (!newStationName.trim()) return;
+    upsertStation({
+      name: newStationName.trim(),
+      role: newStationRole,
+      connection: newStationConn,
+      address: newStationAddr.trim() || 'LOCAL',
+      paperWidth: newStationWidth,
+      copies: 1,
+      active: true,
+    });
+    setNewStationName('');
+  };
+
+  const handleDownloadBackup = () => {
+    const json = exportBackupJson();
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mizban-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleUploadBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        importBackupJson(reader.result);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  return (
+    <div className="space-y-6 max-w-5xl">
+      {/* Restaurant Profile & Finance */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <div>
+          <h2 className="text-sm font-bold text-slate-900">مشخصات رستوران، مالیات و باشگاه مشتریان</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            این اطلاعات روی فاکتور مشتری، منوی دیجیتال و کیوسک نمایش داده می‌شوند.
+          </p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">نام رستوران</label>
+            <input
+              type="text"
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              className="w-full h-10 px-3 border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">نام شعبه</label>
+            <input
+              type="text"
+              value={form.branch}
+              onChange={(e) => setForm({ ...form, branch: e.target.value })}
+              className="w-full h-10 px-3 border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">تلفن تماس</label>
+            <input
+              type="text"
+              dir="ltr"
+              value={form.phone}
+              onChange={(e) => setForm({ ...form, phone: e.target.value })}
+              className="w-full h-10 px-3 text-right border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">نشانی روی فاکتور</label>
+            <input
+              type="text"
+              value={form.address}
+              onChange={(e) => setForm({ ...form, address: e.target.value })}
+              className="w-full h-10 px-3 border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">درصد مالیات بر ارزش افزوده</label>
+            <input
+              type="number"
+              min={0}
+              max={30}
+              value={form.taxPercent}
+              onChange={(e) => setForm({ ...form, taxPercent: Number(e.target.value) })}
+              className="w-full h-10 px-3 border border-slate-200 rounded-lg tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">درصد حق سرویس سالن</label>
+            <input
+              type="number"
+              min={0}
+              max={30}
+              value={form.serviceChargePercent}
+              onChange={(e) => setForm({ ...form, serviceChargePercent: Number(e.target.value) })}
+              className="w-full h-10 px-3 border border-slate-200 rounded-lg tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">مبلغ خرید به ازای ۱ امتیاز (تومان)</label>
+            <input
+              type="number"
+              min={1000}
+              value={form.spendPerPoint}
+              onChange={(e) => setForm({ ...form, spendPerPoint: Number(e.target.value) })}
+              className="w-full h-10 px-3 border border-slate-200 rounded-lg tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">ارزش نقدی هر امتیاز هنگام خرج (تومان)</label>
+            <input
+              type="number"
+              min={100}
+              value={form.pointValue}
+              onChange={(e) => setForm({ ...form, pointValue: Number(e.target.value) })}
+              className="w-full h-10 px-3 border border-slate-200 rounded-lg tabular-nums"
+            />
+          </div>
+        </div>
+        <div>
+          <button
+            onClick={handleSaveSettings}
+            className="h-10 px-6 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+          >
+            ذخیره تنظیمات
+          </button>
+        </div>
+      </div>
+
+      {/* Multi-Counter Printer Routing */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <div>
+          <h2 className="text-sm font-bold text-slate-900">چاپگرهای کانتر، آشپزخانه و مسیر چاپ جداگانه</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            پشتیبانی از چاپگرهای شبکه (LAN/IP)، بلوتوث پوز اندروید، USB و چاپگر مرورگر در عرض ۵۸ و ۸۰ میلی‌متر.
+          </p>
+        </div>
+
+        <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+          {db.stations.map((st) => (
+            <div key={st.id} className="p-4 flex flex-wrap items-center justify-between gap-4 bg-white">
+              <div>
+                <div className="text-xs font-bold text-slate-900">{st.name}</div>
+                <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                  {st.connection.toUpperCase()} · {st.address} · {st.paperWidth}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer ml-2">
+                  <input
+                    type="checkbox"
+                    checked={st.active}
+                    onChange={(e) => upsertStation({ ...st, active: e.target.checked })}
+                    className="accent-teal-700 w-4 h-4"
+                  />
+                  فعال
+                </label>
+                <button
+                  onClick={() => sendTestPrint(st.id)}
+                  className="h-8 px-3 text-[11px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  چاپ تست
+                </button>
+                {st.role !== 'cashier' && (
+                  <button
+                    onClick={() => deleteStation(st.id)}
+                    className="p-1.5 text-slate-400 hover:text-red-700 rounded-lg cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Add New Printer Station */}
+        <div className="grid grid-cols-1 sm:grid-cols-6 gap-2.5 pt-2 items-end text-xs">
+          <input
+            type="text"
+            value={newStationName}
+            onChange={(e) => setNewStationName(e.target.value)}
+            placeholder="نام کانتر (مثلاً کانتر دسر)"
+            className="sm:col-span-2 h-10 px-3 border border-slate-200 rounded-lg"
+          />
+          <select
+            value={newStationRole}
+            onChange={(e) => setNewStationRole(e.target.value as PrintStation['role'])}
+            className="h-10 px-2.5 border border-slate-200 rounded-lg bg-white"
+          >
+            <option value="grill">منقل و گریل</option>
+            <option value="kitchen">آشپزخانه گرم</option>
+            <option value="oven">تنور و پیتزا</option>
+            <option value="cold_bar">بار سرد و نوشیدنی</option>
+            <option value="custom">سایر کانترها</option>
+          </select>
+          <select
+            value={newStationConn}
+            onChange={(e) => setNewStationConn(e.target.value as PrintStation['connection'])}
+            className="h-10 px-2.5 border border-slate-200 rounded-lg bg-white"
+          >
+            <option value="lan">شبکه (LAN)</option>
+            <option value="bluetooth">بلوتوث پوز</option>
+            <option value="usb">USB</option>
+            <option value="browser">مرورگر</option>
+          </select>
+          <input
+            type="text"
+            dir="ltr"
+            value={newStationAddr}
+            onChange={(e) => setNewStationAddr(e.target.value)}
+            placeholder="192.168.1.30:9100"
+            className="h-10 px-3 font-mono border border-slate-200 rounded-lg"
+          />
+          <div className="flex gap-1.5">
+            <select
+              value={newStationWidth}
+              onChange={(e) => setNewStationWidth(e.target.value as '80mm' | '58mm')}
+              className="h-10 px-2 border border-slate-200 rounded-lg bg-white"
+            >
+              <option value="80mm">80mm</option>
+              <option value="58mm">58mm</option>
+            </select>
+            <button
+              onClick={handleAddStation}
+              className="flex-1 h-10 px-3 font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              افزودن
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Offline Backup / Restore */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div>
+          <h2 className="text-sm font-bold text-slate-900">پشتیبان‌گیری و انتقال اطلاعات بین دستگاه‌ها</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            تمام داده‌ها به‌صورت محلی و فوری ذخیره و بین تب‌های باز همگام می‌شوند. برای انتقال به تبلت پوز اندروید یا رایانه دیگر، فایل پشتیبان JSON دریافت کنید.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-3">
+          <button
+            onClick={handleDownloadBackup}
+            className="h-10 px-4 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg inline-flex items-center gap-2 cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            دانلود فایل پشتیبان (JSON)
+          </button>
+          <button
+            onClick={() => fileRef.current?.click()}
+            className="h-10 px-4 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg inline-flex items-center gap-2 cursor-pointer"
+          >
+            <Upload className="w-4 h-4" />
+            بازیابی از فایل پشتیبان
+          </button>
+          <input ref={fileRef} type="file" accept=".json" onChange={handleUploadBackup} className="hidden" />
+          <button
+            onClick={resetDemoData}
+            className="h-10 px-4 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 rounded-lg inline-flex items-center gap-2 cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4" />
+            بازنشانی داده‌های نمونه
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
