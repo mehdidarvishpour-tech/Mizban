@@ -1,0 +1,21 @@
+{
+  "id": "/",
+  "name": "میزبان — سامانه یکپارچه رستوران و سفارشگیر اندروید",
+  "short_name": "میزبان پوز",
+  "description": "مدیریت رستوران، سفارشگیر موبایلی اندروید، حسابداری دوطرفه، سیستم مالیاتی مودیان و دیتابیس SQL.",
+  "lang": "fa",
+  "dir": "rtl",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0F766E",
+  "background_color": "#F6F7F8",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

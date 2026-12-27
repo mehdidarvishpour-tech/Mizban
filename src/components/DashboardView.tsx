@@ -51,7 +51,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
     const maxCatRev = Math.max(1, ...categoryStats.map((c) => c.revenue));
 
     // Order source breakdown
-    const sourceMap: Record<string, number> = { pos: 0, kiosk: 0, digital_menu: 0 };
+    const sourceMap: Record<string, number> = { pos: 0, waiter_android: 0, kiosk: 0, digital_menu: 0 };
     for (const o of activeOrders) {
       sourceMap[o.source] = (sourceMap[o.source] || 0) + o.total;
     }
@@ -187,9 +187,9 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
           <div>
             <h2 className="text-sm font-bold text-slate-900">سهم کانال‌های سفارش‌گیری</h2>
-            <p className="text-xs text-slate-500 mt-0.5">صندوق پوز، کیوسک لمسی و منوی دیجیتال</p>
+            <p className="text-xs text-slate-500 mt-0.5">صندوق پوز، سفارشگیر اندروید، کیوسک و منوی دیجیتال</p>
             <div className="mt-5 divide-y divide-slate-100">
-              {(['pos', 'kiosk', 'digital_menu'] as const).map((src) => {
+              {(['pos', 'waiter_android', 'kiosk', 'digital_menu'] as const).map((src) => {
                 const amount = metrics.sourceMap[src] || 0;
                 const share =
                   metrics.totalRevenue > 0 ? Math.round((amount / metrics.totalRevenue) * 100) : 0;

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ArrowDownLeft, ArrowUpRight, Factory, Plus, Trash2, X } from 'lucide-react';
 import { useRestaurant } from '../context/RestaurantContext';
-import type { Ingredient, IngredientUnit, RecipeIngredientLine, StockMovementType } from '../types/restaurant';
+import type { Ingredient, IngredientUnit, MeasurementUnit, RecipeIngredientLine, StockMovementType } from '../types/restaurant';
 import {
   calculateRecipeCost,
   formatDateTime,
@@ -9,8 +9,6 @@ import {
   formatToman,
   STOCK_MOVEMENT_LABELS,
 } from '../utils/format';
-
-const UNITS: IngredientUnit[] = ['گرم', 'کیلوگرم', 'میلی‌لیتر', 'لیتر', 'عدد', 'بسته'];
 
 export function InventoryView() {
   const {
@@ -20,9 +18,17 @@ export function InventoryView() {
     adjustStock,
     upsertMenuItem,
     runProductionBatch,
+    upsertUnit,
+    deleteUnit,
   } = useRestaurant();
 
-  const [tab, setTab] = useState<'stock' | 'recipes' | 'production' | 'ledger'>('stock');
+  const [tab, setTab] = useState<'stock' | 'recipes' | 'production' | 'units' | 'ledger'>('stock');
+  const [unitForm, setUnitForm] = useState<{ name: string; symbol: string; category: MeasurementUnit['category']; description: string }>({
+    name: '',
+    symbol: '',
+    category: 'بسته‌بندی',
+    description: '',
+  });
   const [editingIng, setEditingIng] = useState<Partial<Ingredient> | null>(null);
   const [stockModal, setStockModal] = useState<{ ing: Ingredient; type: StockMovementType } | null>(null);
   const [stockDelta, setStockDelta] = useState('');
@@ -121,9 +127,10 @@ export function InventoryView() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto">
           {([
-            ['stock', 'موجودی مواد اولیه'],
+            ['stock', 'کالا و مواد اولیه'],
             ['recipes', 'فرمولاسیون و بهای غذا'],
             ['production', 'تولید و تبدیل مواد'],
+            ['units', 'واحدهای اندازه‌گیری'],
             ['ledger', 'کاردکس و گردش انبار'],
           ] as const).map(([key, label]) => (
             <button
@@ -144,7 +151,7 @@ export function InventoryView() {
               setEditingIng({
                 sku: `RM-${db.ingredients.length + 110}`,
                 name: '',
-                unit: 'گرم',
+                unit: db.units[0]?.name || 'گرم',
                 stock: 0,
                 minStock: 1000,
                 unitCost: 0,
@@ -154,7 +161,7 @@ export function InventoryView() {
             className="inline-flex items-center gap-1.5 h-10 px-4 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            تعریف ماده اولیه جدید
+            ایجاد کالا / ماده اولیه جدید
           </button>
         )}
       </div>
@@ -507,6 +514,91 @@ export function InventoryView() {
         </div>
       )}
 
+      {/* Tab: Custom Measurement Units */}
+      {tab === 'units' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">تعریف و مدیریت واحدهای اندازه‌گیری</h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              واحدهای تعریف‌شده در این بخش در ایجاد کالا، فرمولاسیون غذا، خرید و انبارگردانی قابل انتخاب هستند.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs items-end">
+            <input
+              value={unitForm.name}
+              onChange={(e) => setUnitForm((f) => ({ ...f, name: e.target.value }))}
+              placeholder="نام واحد (مثلاً شیشه، گالن، تخته)"
+              className="sm:col-span-3 h-10 px-3 border border-slate-200 rounded-lg"
+            />
+            <input
+              value={unitForm.symbol}
+              onChange={(e) => setUnitForm((f) => ({ ...f, symbol: e.target.value }))}
+              placeholder="نماد / مخفف"
+              className="sm:col-span-2 h-10 px-3 border border-slate-200 rounded-lg"
+            />
+            <select
+              value={unitForm.category}
+              onChange={(e) => setUnitForm((f) => ({ ...f, category: e.target.value as MeasurementUnit['category'] }))}
+              className="sm:col-span-2 h-10 px-3 border border-slate-200 rounded-lg bg-white"
+            >
+              <option value="وزن">وزن</option>
+              <option value="حجم">حجم</option>
+              <option value="شمارشی">شمارشی</option>
+              <option value="بسته‌بندی">بسته‌بندی</option>
+            </select>
+            <input
+              value={unitForm.description}
+              onChange={(e) => setUnitForm((f) => ({ ...f, description: e.target.value }))}
+              placeholder="توضیحات کاربرد..."
+              className="sm:col-span-3 h-10 px-3 border border-slate-200 rounded-lg"
+            />
+            <button
+              onClick={() => {
+                if (!unitForm.name.trim()) return;
+                upsertUnit({
+                  name: unitForm.name.trim(),
+                  symbol: unitForm.symbol.trim() || unitForm.name.trim(),
+                  category: unitForm.category,
+                  description: unitForm.description.trim() || undefined,
+                });
+                setUnitForm({ name: '', symbol: '', category: 'بسته‌بندی', description: '' });
+              }}
+              className="sm:col-span-2 h-10 font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
+            >
+              افزودن واحد
+            </button>
+          </div>
+          <div className="overflow-x-auto border border-slate-200 rounded-xl">
+            <table className="w-full text-right text-xs">
+              <thead className="bg-slate-50 border-b border-slate-100 text-slate-500">
+                <tr>
+                  <th className="py-2.5 px-4">نام واحد</th>
+                  <th className="py-2.5 px-4">نماد</th>
+                  <th className="py-2.5 px-4">گروه</th>
+                  <th className="py-2.5 px-4">توضیحات</th>
+                  <th className="py-2.5 px-4 text-center">حذف</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {db.units.map((u) => (
+                  <tr key={u.id}>
+                    <td className="py-2.5 px-4 font-bold text-slate-900">{u.name}</td>
+                    <td className="py-2.5 px-4 font-mono text-slate-600">{u.symbol}</td>
+                    <td className="py-2.5 px-4 text-teal-800 font-semibold">{u.category}</td>
+                    <td className="py-2.5 px-4 text-slate-500">{u.description || '—'}</td>
+                    <td className="py-2.5 px-4 text-center">
+                      <button onClick={() => deleteUnit(u.id)} className="p-1 text-slate-400 hover:text-red-600 cursor-pointer">
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* Tab 4: Stock Movement Ledger */}
       {tab === 'ledger' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -580,8 +672,8 @@ export function InventoryView() {
                   onChange={(e) => setEditingIng({ ...editingIng, unit: e.target.value as IngredientUnit })}
                   className="w-full h-10 px-3 border border-slate-200 rounded-lg bg-white"
                 >
-                  {UNITS.map((u) => (
-                    <option key={u} value={u}>{u}</option>
+                  {db.units.map((u) => (
+                    <option key={u.id} value={u.name}>{u.name}</option>
                   ))}
                 </select>
               </div>

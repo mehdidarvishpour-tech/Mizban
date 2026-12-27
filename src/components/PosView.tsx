@@ -1,7 +1,20 @@
 import { useMemo, useState } from 'react';
-import { Minus, Plus, Printer, Search, Trash2, UserPlus, X } from 'lucide-react';
+import {
+  Gift,
+  LayoutGrid,
+  List,
+  Minus,
+  Plus,
+  Printer,
+  Rows3,
+  Search,
+  Sparkles,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import { useRestaurant } from '../context/RestaurantContext';
-import type { MenuItem, OrderType, PaymentMethod } from '../types/restaurant';
+import type { MenuItem, OrderPaymentStatus, OrderType, PaymentMethod, PosDisplayMode } from '../types/restaurant';
 import { formatNumber, formatShortToman, formatToman, ORDER_TYPE_LABELS } from '../utils/format';
 import { DishMedia } from './DishMedia';
 
@@ -21,7 +34,7 @@ interface PosViewProps {
 }
 
 export function PosView({ initialTableId }: PosViewProps) {
-  const { db, placeOrder, openPrintPreview, upsertCustomer, notify } = useRestaurant();
+  const { db, placeOrder, openPrintPreview, upsertCustomer, updateDisplayModes, notify } = useRestaurant();
 
   const [orderType, setOrderType] = useState<OrderType>('dine_in');
   const [selectedTableId, setSelectedTableId] = useState<string>(initialTableId || db.tables[1]?.id || '');
@@ -30,6 +43,7 @@ export function PosView({ initialTableId }: PosViewProps) {
   const [cart, setCart] = useState<CartLine[]>([]);
   const [orderNote, setOrderNote] = useState('');
   const [discountInput, setDiscountInput] = useState('');
+  const [selectedFestivalId, setSelectedFestivalId] = useState<string>('auto');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('card_pos');
   const [redeemPoints, setRedeemPoints] = useState(0);
   const [customerPhoneInput, setCustomerPhoneInput] = useState('');
@@ -41,11 +55,69 @@ export function PosView({ initialTableId }: PosViewProps) {
   const [pickedModifiers, setPickedModifiers] = useState<Record<string, string>>({});
   const [itemNote, setItemNote] = useState('');
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
+  const [deliveryAddress, setDeliveryAddress] = useState('');
+  const [deliveryFeeInput, setDeliveryFeeInput] = useState('45000');
+  const [deliveryCourierId, setDeliveryCourierId] = useState('');
+  const [deliveryPaymentStatus, setDeliveryPaymentStatus] = useState<OrderPaymentStatus>('cod');
+
+  const displayMode: PosDisplayMode = db.settings.displayModes.pos;
 
   const selectedCustomer = useMemo(
     () => db.customers.find((c) => c.id === selectedCustomerId),
     [db.customers, selectedCustomerId]
   );
+
+  const activeFestivals = useMemo(
+    () => db.festivals.filter((f) => f.active),
+    [db.festivals]
+  );
+
+  // Smart recommendations from selected customer's history, fallback to overall bestsellers
+  const recommendedItems = useMemo(() => {
+    const counts = new Map<string, number>();
+    const relevantOrders = selectedCustomer
+      ? db.orders.filter(
+          (o) =>
+            o.status !== 'cancelled' &&
+            (o.customerId === selectedCustomer.id || o.customerPhone === selectedCustomer.phone)
+        )
+      : db.orders.filter((o) => o.status !== 'cancelled');
+
+    for (const o of relevantOrders) {
+      for (const it of o.items) {
+        counts.set(it.menuItemId, (counts.get(it.menuItemId) || 0) + it.quantity);
+      }
+    }
+
+    const ranked = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([id, qty]) => ({ item: db.menuItems.find((m) => m.id === id && m.available), qty }))
+      .filter((x): x is { item: MenuItem; qty: number } => Boolean(x.item))
+      .slice(0, 4);
+
+    if (ranked.length === 0 && selectedCustomer) {
+      // Fallback to bestsellers if customer has no prior order history yet
+      const fallbackCounts = new Map<string, number>();
+      for (const o of db.orders.filter((ord) => ord.status !== 'cancelled')) {
+        for (const it of o.items) {
+          fallbackCounts.set(it.menuItemId, (fallbackCounts.get(it.menuItemId) || 0) + it.quantity);
+        }
+      }
+      return {
+        isPersonal: false,
+        items: Array.from(fallbackCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .map(([id, qty]) => ({ item: db.menuItems.find((m) => m.id === id && m.available), qty }))
+          .filter((x): x is { item: MenuItem; qty: number } => Boolean(x.item))
+          .slice(0, 4),
+      };
+    }
+
+    return {
+      isPersonal: Boolean(selectedCustomer && ranked.length > 0),
+      items: ranked,
+    };
+  }, [db.orders, db.menuItems, selectedCustomer]);
 
   const filteredItems = useMemo(() => {
     return db.menuItems.filter((item) => {
@@ -130,18 +202,68 @@ export function PosView({ initialTableId }: PosViewProps) {
   };
 
   const subtotal = cart.reduce((sum, l) => sum + l.unitPrice * l.quantity, 0);
-  const discount = Math.min(subtotal, Math.max(0, Number(discountInput) || 0));
-  const safeRedeemPoints = Math.min(redeemPoints, selectedCustomer?.points || 0);
+
+  // Calculate festival discount & points multiplier
+  const appliedFestival = useMemo(() => {
+    if (selectedFestivalId === 'none' || subtotal === 0) return null;
+    const computeFestDiscount = (fest: (typeof activeFestivals)[number]) => {
+      if (subtotal < fest.minOrderAmount) return -1;
+      const eligibleSubtotal = fest.applicableCategoryId
+        ? cart.reduce((s, line) => {
+            const mi = db.menuItems.find((m) => m.id === line.menuItemId);
+            return mi && mi.categoryId === fest.applicableCategoryId ? s + line.unitPrice * line.quantity : s;
+          }, 0)
+        : subtotal;
+      if (eligibleSubtotal <= 0) return -1;
+      return Math.min(
+        eligibleSubtotal,
+        Math.round((eligibleSubtotal * fest.discountPercent) / 100) + fest.fixedDiscount
+      );
+    };
+
+    if (selectedFestivalId === 'auto') {
+      let best: { fest: (typeof activeFestivals)[number]; amount: number } | null = null;
+      for (const f of activeFestivals) {
+        const amt = computeFestDiscount(f);
+        if (amt >= 0 && (!best || amt > best.amount)) {
+          best = { fest: f, amount: amt };
+        }
+      }
+      return best;
+    }
+
+    const chosen = activeFestivals.find((f) => f.id === selectedFestivalId);
+    if (!chosen) return null;
+    const amt = computeFestDiscount(chosen);
+    return amt >= 0 ? { fest: chosen, amount: amt } : null;
+  }, [selectedFestivalId, activeFestivals, subtotal, cart, db.menuItems]);
+
+  const festivalDiscount = appliedFestival?.amount || 0;
+  const bonusPointsMultiplier = appliedFestival?.fest.bonusPointsMultiplier || 1;
+  const manualDiscount = Math.min(Math.max(0, subtotal - festivalDiscount), Math.max(0, Number(discountInput) || 0));
+  const totalDiscount = festivalDiscount + manualDiscount;
+
+  const maxPointsRedeemableByTotal = Math.floor(
+    Math.max(0, subtotal - totalDiscount) / Math.max(1, db.settings.pointValue)
+  );
+  const safeRedeemPoints = Math.min(redeemPoints, selectedCustomer?.points || 0, maxPointsRedeemableByTotal);
   const loyaltyAmount = Math.min(
-    Math.max(0, subtotal - discount),
+    Math.max(0, subtotal - totalDiscount),
     safeRedeemPoints * db.settings.pointValue
   );
-  const net = Math.max(0, subtotal - discount - loyaltyAmount);
+  const net = Math.max(0, subtotal - totalDiscount - loyaltyAmount);
   const serviceCharge =
     orderType === 'dine_in' ? Math.round((net * db.settings.serviceChargePercent) / 100) : 0;
+  const deliveryFee =
+    orderType === 'delivery' ? Math.max(0, Number(deliveryFeeInput) || 0) : 0;
   const tax = Math.round((net * db.settings.taxPercent) / 100);
-  const grandTotal = net + serviceCharge + tax;
+  const grandTotal = net + serviceCharge + tax + deliveryFee;
   const cartItemCount = cart.reduce((s, l) => s + l.quantity, 0);
+
+  const estimatedPointsEarned =
+    db.settings.spendPerPoint > 0 && grandTotal > 0
+      ? Math.floor((grandTotal / db.settings.spendPerPoint) * bonusPointsMultiplier)
+      : 0;
 
   const handleLookupPhone = () => {
     const clean = customerPhoneInput.trim();
@@ -169,6 +291,11 @@ export function PosView({ initialTableId }: PosViewProps) {
     setQuickCustModal(false);
   };
 
+  const handleRedeemAllPoints = () => {
+    if (!selectedCustomer) return;
+    setRedeemPoints(Math.min(selectedCustomer.points, maxPointsRedeemableByTotal));
+  };
+
   const handleCheckout = (shouldPrintPreview: boolean) => {
     if (cart.length === 0) {
       notify('سبد سفارش خالی است.', 'warning');
@@ -180,18 +307,30 @@ export function PosView({ initialTableId }: PosViewProps) {
       tableId: orderType === 'dine_in' ? selectedTableId || undefined : undefined,
       customerId: selectedCustomer?.id,
       customerName: selectedCustomer?.name,
-      customerPhone: selectedCustomer?.phone,
-      discount,
+      customerPhone: selectedCustomer?.phone || customerPhoneInput.trim() || undefined,
+      discount: totalDiscount,
       loyaltyPointsToRedeem: safeRedeemPoints,
       paymentMethod,
       note: orderNote.trim() || undefined,
+      bonusPointsMultiplier,
+      festivalTitle: appliedFestival?.fest.title,
+      deliveryAddress: orderType === 'delivery' ? deliveryAddress.trim() || undefined : undefined,
+      deliveryFee: orderType === 'delivery' ? deliveryFee : undefined,
+      courierId: orderType === 'delivery' ? deliveryCourierId || undefined : undefined,
+      paymentStatus: orderType === 'delivery' ? deliveryPaymentStatus : 'paid',
       items: cart.map(({ lineKey: _k, ...rest }) => rest),
     });
+
+    if (result.baleMessage) {
+      notify(`فاکتور #${result.order.orderNumber} آماده ارسال خودکار در صف پیام‌رسان بله قرار گرفت.`, 'info');
+    }
 
     setCart([]);
     setDiscountInput('');
     setRedeemPoints(0);
     setOrderNote('');
+    setDeliveryAddress('');
+    setDeliveryCourierId('');
     setMobileCartOpen(false);
     if (shouldPrintPreview) {
       openPrintPreview(result.tickets);
@@ -201,13 +340,13 @@ export function PosView({ initialTableId }: PosViewProps) {
   const renderCartPanel = () => (
     <div className="flex flex-col h-full bg-white border border-slate-200 rounded-xl overflow-hidden">
       {/* Order Type Segmented Control */}
-      <div className="p-3.5 border-b border-slate-100 space-y-3">
+      <div className="p-3.5 border-b border-slate-100 space-y-2.5">
         <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
           {(['dine_in', 'takeaway', 'delivery'] as OrderType[]).map((t) => (
             <button
               key={t}
               onClick={() => setOrderType(t)}
-              className={`min-h-[38px] text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+              className={`min-h-[36px] text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                 orderType === t
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -222,7 +361,7 @@ export function PosView({ initialTableId }: PosViewProps) {
           <select
             value={selectedTableId}
             onChange={(e) => setSelectedTableId(e.target.value)}
-            className="w-full h-10 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
           >
             {db.tables.map((tbl) => (
               <option key={tbl.id} value={tbl.id}>
@@ -233,6 +372,54 @@ export function PosView({ initialTableId }: PosViewProps) {
           </select>
         )}
 
+        {orderType === 'delivery' && (
+          <div className="space-y-1.5 bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-[11px]">
+            <input
+              type="text"
+              value={deliveryAddress}
+              onChange={(e) => setDeliveryAddress(e.target.value)}
+              placeholder="نشانی دقیق تحویل (پیک)..."
+              className="w-full h-8 px-2.5 bg-white border border-slate-200 rounded-md"
+            />
+            <div className="grid grid-cols-2 gap-1.5">
+              <select
+                value={deliveryCourierId}
+                onChange={(e) => {
+                  setDeliveryCourierId(e.target.value);
+                  const c = db.couriers.find((x) => x.id === e.target.value);
+                  if (c) setDeliveryFeeInput(String(c.defaultFee));
+                }}
+                className="h-8 px-2 bg-white border border-slate-200 rounded-md"
+              >
+                <option value="">انتخاب پیک (بعداً)</option>
+                {db.couriers
+                  .filter((c) => c.active)
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.vehicleType})
+                    </option>
+                  ))}
+              </select>
+              <input
+                type="number"
+                min={0}
+                value={deliveryFeeInput}
+                onChange={(e) => setDeliveryFeeInput(e.target.value)}
+                placeholder="کرایه ارسال"
+                className="h-8 px-2 bg-white border border-slate-200 rounded-md tabular-nums"
+              />
+            </div>
+            <select
+              value={deliveryPaymentStatus}
+              onChange={(e) => setDeliveryPaymentStatus(e.target.value as OrderPaymentStatus)}
+              className="w-full h-8 px-2 bg-white border border-slate-200 rounded-md"
+            >
+              <option value="cod">پرداخت در محل (تسویه با پیک)</option>
+              <option value="paid">پرداخت‌شده هنگام ثبت</option>
+            </select>
+          </div>
+        )}
+
         {/* Customer Phone Lookup */}
         <div className="flex gap-1.5">
           <input
@@ -241,7 +428,7 @@ export function PosView({ initialTableId }: PosViewProps) {
             value={customerPhoneInput}
             onChange={(e) => setCustomerPhoneInput(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleLookupPhone()}
-            placeholder="شماره همراه مشتری (باشگاه)"
+            placeholder="شماره همراه مشتری (باشگاه و بله)"
             className="flex-1 h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg text-right focus:outline-none focus:border-teal-600"
           />
           <button
@@ -277,9 +464,9 @@ export function PosView({ initialTableId }: PosViewProps) {
       {/* Cart Items */}
       <div className="flex-1 overflow-y-auto px-3.5 py-2 divide-y divide-slate-100">
         {cart.length === 0 ? (
-          <div className="h-full min-h-[160px] flex flex-col items-center justify-center text-center px-4 text-slate-400">
+          <div className="h-full min-h-[140px] flex flex-col items-center justify-center text-center px-4 text-slate-400">
             <p className="text-xs font-medium text-slate-500">سبد سفارش خالی است</p>
-            <p className="text-[11px] mt-1">برای افزودن، روی هر غذا از لیست کلیک کنید.</p>
+            <p className="text-[11px] mt-1">برای افزودن، روی هر غذا یا سفارش پیشنهادی کلیک کنید.</p>
           </div>
         ) : (
           cart.map((line) => (
@@ -321,8 +508,27 @@ export function PosView({ initialTableId }: PosViewProps) {
         )}
       </div>
 
-      {/* Discount, Note & Checkout */}
-      <div className="p-3.5 border-t border-slate-200 bg-slate-50/70 space-y-2.5">
+      {/* Festival, Loyalty, Discount & Checkout */}
+      <div className="p-3.5 border-t border-slate-200 bg-slate-50/70 space-y-2">
+        {activeFestivals.length > 0 && (
+          <div className="flex items-center gap-1.5 text-[11px]">
+            <Gift className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+            <select
+              value={selectedFestivalId}
+              onChange={(e) => setSelectedFestivalId(e.target.value)}
+              className="flex-1 h-8 px-2 bg-white border border-slate-200 rounded-lg text-[11px]"
+            >
+              <option value="auto">اعمال خودکار بهترین جشنواره</option>
+              <option value="none">بدون جشنواره</option>
+              {activeFestivals.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.title} ({f.discountPercent > 0 ? `${formatNumber(f.discountPercent)}٪` : formatToman(f.fixedDiscount)} · {formatNumber(f.bonusPointsMultiplier)}× امتیاز)
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 gap-2">
           <input
             type="number"
@@ -330,48 +536,72 @@ export function PosView({ initialTableId }: PosViewProps) {
             value={discountInput}
             onChange={(e) => setDiscountInput(e.target.value)}
             placeholder="تخفیف دستی (تومان)"
-            className="h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600 tabular-nums"
+            className="h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600 tabular-nums"
           />
           <input
             type="text"
             value={orderNote}
             onChange={(e) => setOrderNote(e.target.value)}
             placeholder="یادداشت سفارش..."
-            className="h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            className="h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
           />
         </div>
 
         {selectedCustomer && selectedCustomer.points > 0 && (
           <div className="flex items-center justify-between gap-2 text-[11px] bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
-            <span className="text-slate-600">
-              استفاده از امتیاز (هر امتیاز {formatToman(db.settings.pointValue)}):
+            <span className="text-slate-600 truncate">
+              خرج امتیاز ({formatToman(db.settings.pointValue)}/امتیاز)
             </span>
-            <input
-              type="number"
-              min={0}
-              max={selectedCustomer.points}
-              value={redeemPoints}
-              onChange={(e) => setRedeemPoints(Math.max(0, Math.min(selectedCustomer.points, Number(e.target.value) || 0)))}
-              className="w-16 h-7 px-2 text-center bg-slate-50 border border-slate-200 rounded tabular-nums"
-            />
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={handleRedeemAllPoints}
+                className="h-6 px-2 text-[10px] font-bold text-teal-800 bg-teal-50 hover:bg-teal-100 rounded cursor-pointer"
+              >
+                همه
+              </button>
+              <input
+                type="number"
+                min={0}
+                max={selectedCustomer.points}
+                value={redeemPoints}
+                onChange={(e) =>
+                  setRedeemPoints(
+                    Math.max(0, Math.min(selectedCustomer.points, Number(e.target.value) || 0))
+                  )
+                }
+                className="w-14 h-6 px-1.5 text-center bg-slate-50 border border-slate-200 rounded tabular-nums"
+              />
+            </div>
           </div>
         )}
 
-        <div className="text-xs space-y-1 pt-1">
+        <div className="text-xs space-y-1 pt-0.5">
           <div className="flex justify-between text-slate-600">
             <span>جمع اقلام</span>
             <span className="tabular-nums">{formatToman(subtotal)}</span>
           </div>
-          {discount + loyaltyAmount > 0 && (
+          {festivalDiscount > 0 && appliedFestival && (
+            <div className="flex justify-between text-teal-700">
+              <span>جشنواره {appliedFestival.fest.title}</span>
+              <span className="tabular-nums">-{formatToman(festivalDiscount)}</span>
+            </div>
+          )}
+          {manualDiscount + loyaltyAmount > 0 && (
             <div className="flex justify-between text-emerald-700">
-              <span>تخفیف و امتیاز</span>
-              <span className="tabular-nums">-{formatToman(discount + loyaltyAmount)}</span>
+              <span>تخفیف دستی و امتیاز</span>
+              <span className="tabular-nums">-{formatToman(manualDiscount + loyaltyAmount)}</span>
             </div>
           )}
           {serviceCharge > 0 && (
             <div className="flex justify-between text-slate-500">
               <span>حق سرویس ({formatNumber(db.settings.serviceChargePercent)}٪)</span>
               <span className="tabular-nums">{formatToman(serviceCharge)}</span>
+            </div>
+          )}
+          {deliveryFee > 0 && (
+            <div className="flex justify-between text-slate-600">
+              <span>هزینه ارسال پیک</span>
+              <span className="tabular-nums">{formatToman(deliveryFee)}</span>
             </div>
           )}
           <div className="flex justify-between text-slate-500">
@@ -382,6 +612,14 @@ export function PosView({ initialTableId }: PosViewProps) {
             <span>مبلغ قابل پرداخت</span>
             <span className="tabular-nums">{formatToman(grandTotal)}</span>
           </div>
+          {estimatedPointsEarned > 0 && (
+            <div className="flex justify-between text-[11px] text-teal-700 font-semibold">
+              <span>
+                امتیاز قابل دریافت{bonusPointsMultiplier > 1 ? ` (ضریب ${formatNumber(bonusPointsMultiplier)}×)` : ''}
+              </span>
+              <span className="tabular-nums">+{formatNumber(estimatedPointsEarned)} امتیاز</span>
+            </div>
+          )}
         </div>
 
         {/* Payment Methods */}
@@ -394,7 +632,7 @@ export function PosView({ initialTableId }: PosViewProps) {
             <button
               key={pm}
               onClick={() => setPaymentMethod(pm)}
-              className={`h-9 text-[11px] font-semibold rounded-lg border transition-colors cursor-pointer ${
+              className={`h-8 text-[11px] font-semibold rounded-lg border transition-colors cursor-pointer ${
                 paymentMethod === pm
                   ? 'bg-slate-900 text-white border-slate-900'
                   : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
@@ -408,10 +646,10 @@ export function PosView({ initialTableId }: PosViewProps) {
         <button
           onClick={() => handleCheckout(true)}
           disabled={cart.length === 0}
-          className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-xl transition-colors cursor-pointer"
+          className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-xl transition-colors cursor-pointer"
         >
           <Printer className="w-4 h-4" />
-          ثبت و چاپ فیش کانترها
+          ثبت، صف بله و چاپ کانترها
         </button>
       </div>
     </div>
@@ -419,24 +657,58 @@ export function PosView({ initialTableId }: PosViewProps) {
 
   return (
     <div className="h-[calc(100vh-116px)] flex flex-col lg:flex-row gap-5">
-      {/* Left: Touch Menu Grid */}
+      {/* Left: Touch Menu Area */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Search + Category Bar */}
-        <div className="flex flex-col sm:flex-row gap-3 mb-4">
-          <div className="relative flex-1 max-w-sm">
-            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="جستجوی نام غذا یا کد..."
-              className="w-full h-11 pr-9 pl-3 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-teal-600"
-            />
+        {/* Search + Display Mode + Categories */}
+        <div className="flex flex-col gap-2.5 mb-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[180px] max-w-sm">
+              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="جستجوی نام غذا یا کد..."
+                className="w-full h-10 pr-9 pl-3 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-teal-600"
+              />
+            </div>
+
+            {/* POS Display Mode Switcher */}
+            <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg mr-auto">
+              <button
+                onClick={() => updateDisplayModes({ pos: 'grid' })}
+                title="کارت تصویری"
+                className={`p-1.5 rounded-md cursor-pointer ${
+                  displayMode === 'grid' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'
+                }`}
+              >
+                <LayoutGrid className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => updateDisplayModes({ pos: 'compact' })}
+                title="کارت فشرده"
+                className={`p-1.5 rounded-md cursor-pointer ${
+                  displayMode === 'compact' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'
+                }`}
+              >
+                <Rows3 className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => updateDisplayModes({ pos: 'list' })}
+                title="لیست سریع"
+                className={`p-1.5 rounded-md cursor-pointer ${
+                  displayMode === 'list' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500'
+                }`}
+              >
+                <List className="w-4 h-4" />
+              </button>
+            </div>
           </div>
+
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
             <button
               onClick={() => setActiveCatId('all')}
-              className={`h-11 px-4 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              className={`h-9 px-3.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 activeCatId === 'all'
                   ? 'bg-slate-900 text-white'
                   : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -448,7 +720,7 @@ export function PosView({ initialTableId }: PosViewProps) {
               <button
                 key={cat.id}
                 onClick={() => setActiveCatId(cat.id)}
-                className={`h-11 px-4 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`h-9 px-3.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   activeCatId === cat.id
                     ? 'bg-slate-900 text-white'
                     : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -460,47 +732,140 @@ export function PosView({ initialTableId }: PosViewProps) {
           </div>
         </div>
 
-        {/* Touch Grid */}
-        <div className="flex-1 overflow-y-auto pl-1 pb-20 lg:pb-2">
-          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3.5">
-            {filteredItems.map((item) => {
-              const inCartQty = cart
-                .filter((c) => c.menuItemId === item.id)
-                .reduce((s, c) => s + c.quantity, 0);
-              return (
+        {/* Smart Recommended Order Bar */}
+        {recommendedItems.items.length > 0 && (
+          <div className="mb-3 bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-800 shrink-0">
+              <Sparkles className="w-3.5 h-3.5" />
+              {recommendedItems.isPersonal
+                ? `پیشنهادی برای ${selectedCustomer?.name}:`
+                : 'پرفروش‌ترین و پیشنهادی:'}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {recommendedItems.items.map(({ item, qty }) => (
                 <button
                   key={item.id}
                   onClick={() => handleTapItem(item)}
-                  className="text-right bg-white border border-slate-200 hover:border-teal-600 rounded-xl overflow-hidden flex flex-col transition-all active:scale-[0.98] cursor-pointer"
+                  className="h-7 px-2.5 text-[11px] font-semibold bg-slate-50 hover:bg-teal-50 border border-slate-200 hover:border-teal-400 text-slate-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <div className="relative">
-                    <DishMedia src={item.image} alt={item.name} className="aspect-[4/3] w-full" />
-                    {inCartQty > 0 && (
-                      <div className="absolute top-2 left-2 bg-teal-700 text-white text-xs font-bold w-6 h-6 rounded-full flex items-center justify-center tabular-nums">
-                        {formatNumber(inCartQty)}
+                  <span>{item.name}</span>
+                  <span className="text-[10px] text-slate-400 tabular-nums">({formatNumber(qty)}×)</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Menu Items View based on POS Display Mode */}
+        <div className="flex-1 overflow-y-auto pl-1 pb-20 lg:pb-2">
+          {displayMode === 'grid' && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3.5">
+              {filteredItems.map((item) => {
+                const inCartQty = cart
+                  .filter((c) => c.menuItemId === item.id)
+                  .reduce((s, c) => s + c.quantity, 0);
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => handleTapItem(item)}
+                    className="text-right bg-white border border-slate-200 hover:border-teal-600 rounded-xl overflow-hidden flex flex-col transition-all active:scale-[0.98] cursor-pointer"
+                  >
+                    <div className="relative">
+                      <DishMedia src={item.image} alt={item.name} className="aspect-[4/3] w-full" />
+                      {inCartQty > 0 && (
+                        <div className="absolute top-2 left-2 bg-teal-700 text-white text-xs font-bold w-6 h-6 rounded-full flex items-center justify-center tabular-nums">
+                          {formatNumber(inCartQty)}
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-3 flex-1 flex flex-col justify-between w-full">
+                      <div>
+                        <div className="text-xs font-bold text-slate-900 line-clamp-1">{item.name}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                          {stationName(item.stationId)}
+                        </div>
                       </div>
+                      <div className="text-xs font-extrabold text-teal-800 tabular-nums mt-2">
+                        {formatShortToman(item.price)}{' '}
+                        <span className="font-normal text-[10px] text-slate-500">تومان</span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {displayMode === 'compact' && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-5 gap-2.5">
+              {filteredItems.map((item) => {
+                const inCartQty = cart
+                  .filter((c) => c.menuItemId === item.id)
+                  .reduce((s, c) => s + c.quantity, 0);
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => handleTapItem(item)}
+                    className="relative text-right bg-white border border-slate-200 hover:border-teal-600 rounded-xl p-3 flex flex-col justify-between min-h-[86px] transition-all active:scale-[0.98] cursor-pointer"
+                  >
+                    {inCartQty > 0 && (
+                      <span className="absolute top-2 left-2 bg-teal-700 text-white text-[10px] font-bold w-5 h-5 rounded-full flex items-center justify-center tabular-nums">
+                        {formatNumber(inCartQty)}
+                      </span>
                     )}
-                  </div>
-                  <div className="p-3 flex-1 flex flex-col justify-between w-full">
                     <div>
-                      <div className="text-xs font-bold text-slate-900 line-clamp-1">{item.name}</div>
-                      <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                      <div className="text-xs font-bold text-slate-900 line-clamp-2 pl-5">{item.name}</div>
+                      <div className="text-[10px] text-slate-400 mt-0.5 truncate">
                         {stationName(item.stationId)}
                       </div>
                     </div>
                     <div className="text-xs font-extrabold text-teal-800 tabular-nums mt-2">
-                      {formatShortToman(item.price)} <span className="font-normal text-[10px] text-slate-500">تومان</span>
+                      {formatShortToman(item.price)}
                     </div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {displayMode === 'list' && (
+            <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
+              {filteredItems.map((item) => {
+                const inCartQty = cart
+                  .filter((c) => c.menuItemId === item.id)
+                  .reduce((s, c) => s + c.quantity, 0);
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => handleTapItem(item)}
+                    className="w-full px-4 py-2.5 flex items-center justify-between gap-3 text-right hover:bg-teal-50/50 transition-colors cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <span className="text-xs font-bold text-slate-900">{item.name}</span>
+                      <span className="text-[11px] text-slate-400 mx-1.5">·</span>
+                      <span className="text-[11px] text-slate-500">{stationName(item.stationId)}</span>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      {inCartQty > 0 && (
+                        <span className="text-xs font-bold text-teal-700 tabular-nums">
+                          {formatNumber(inCartQty)}×
+                        </span>
+                      )}
+                      <span className="text-xs font-extrabold text-slate-900 tabular-nums">
+                        {formatToman(item.price)}
+                      </span>
+                      <Plus className="w-4 h-4 text-teal-700" />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Desktop Cart Sidebar */}
-      <div className="hidden lg:block w-[360px] shrink-0 h-full">{renderCartPanel()}</div>
+      <div className="hidden lg:block w-[368px] shrink-0 h-full">{renderCartPanel()}</div>
 
       {/* Mobile Floating Cart Trigger */}
       <div className="lg:hidden fixed bottom-3 inset-x-3 z-30">

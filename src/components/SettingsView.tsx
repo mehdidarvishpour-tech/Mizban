@@ -1,19 +1,25 @@
 import { useRef, useState } from 'react';
 import { Download, Plus, Printer, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { useRestaurant } from '../context/RestaurantContext';
-import type { PrintStation } from '../types/restaurant';
+import type { PrintStation, WaiterProfile } from '../types/restaurant';
 
 export function SettingsView() {
   const {
     db,
     updateSettings,
+    updateDisplayModes,
     upsertStation,
     deleteStation,
     sendTestPrint,
+    addWaiter,
+    deleteWaiter,
     exportBackupJson,
     importBackupJson,
     resetDemoData,
   } = useRestaurant();
+
+  const [newWaiterName, setNewWaiterName] = useState('');
+  const [newWaiterRole, setNewWaiterRole] = useState<WaiterProfile['role']>('سالن‌دار');
 
   const [form, setForm] = useState(db.settings);
   const [newStationName, setNewStationName] = useState('');
@@ -166,6 +172,127 @@ export function SettingsView() {
         </div>
       </div>
 
+      {/* Display Modes for System, POS & Kiosk */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+        <div>
+          <h2 className="text-sm font-bold text-slate-900">مدل نمایشی سیستم، پوز اندروید و کیوسک</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            تغییرات بلافاصله در کل نرم‌افزار، ترمینال فروش پوز و صفحه کیوسک مشتریان اعمال می‌شود.
+          </p>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div className="border border-slate-200 rounded-xl p-4 space-y-2.5">
+            <div className="font-bold text-slate-900">نمای صفحه سیستم (پنل مدیریت)</div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {([
+                ['comfortable', 'راحت'],
+                ['compact', 'فشرده'],
+                ['touch', 'لمسی'],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val}
+                  onClick={() => updateDisplayModes({ system: val })}
+                  className={`h-9 rounded-lg font-semibold cursor-pointer ${
+                    db.settings.displayModes.system === val
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="border border-slate-200 rounded-xl p-4 space-y-2.5">
+            <div className="font-bold text-slate-900">نمای ترمینال پوز اندروید</div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {([
+                ['grid', 'کارت تصویری'],
+                ['compact', 'کارت فشرده'],
+                ['list', 'لیست سریع'],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val}
+                  onClick={() => updateDisplayModes({ pos: val })}
+                  className={`h-9 rounded-lg font-semibold cursor-pointer ${
+                    db.settings.displayModes.pos === val
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="border border-slate-200 rounded-xl p-4 space-y-2.5">
+            <div className="font-bold text-slate-900">نمای کیوسک لمسی مشتری</div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {([
+                ['cards', 'کارت کلاسیک'],
+                ['editorial', 'تصویری بزرگ'],
+                ['list', 'فهرست ساده'],
+              ] as const).map(([val, label]) => (
+                <button
+                  key={val}
+                  onClick={() => updateDisplayModes({ kiosk: val })}
+                  className={`h-9 rounded-lg font-semibold cursor-pointer ${
+                    db.settings.displayModes.kiosk === val
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Bale Messenger Auto-Dispatch Settings */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">ارسال خودکار فاکتور به پیام‌رسان بله</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              به محض ثبت فاکتور برای مشتری دارای شماره موبایل، پیام فاکتور آماده ارسال شده و در صف بله ثبت می‌گردد.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={form.baleAutoSend}
+              onChange={(e) => {
+                const next = { ...form, baleAutoSend: e.target.checked };
+                setForm(next);
+                updateSettings({ baleAutoSend: e.target.checked });
+              }}
+              className="accent-teal-700 w-4 h-4"
+            />
+            فعال‌سازی صف خودکار بله
+          </label>
+        </div>
+        <div className="text-xs space-y-2">
+          <label className="block font-semibold text-slate-700">پاورقی پیش‌فرض پیام فاکتور در بله</label>
+          <textarea
+            rows={2}
+            value={form.baleMessageTemplate}
+            onChange={(e) => setForm({ ...form, baleMessageTemplate: e.target.value })}
+            className="w-full p-3 border border-slate-200 rounded-lg leading-relaxed"
+            placeholder="پیام تشکر و دعوت به خرید بعدی..."
+          />
+          <button
+            onClick={() => updateSettings({ baleMessageTemplate: form.baleMessageTemplate })}
+            className="h-9 px-5 font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+          >
+            ذخیره قالب پیام بله
+          </button>
+        </div>
+      </div>
+
       {/* Multi-Counter Printer Routing */}
       <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div>
@@ -269,6 +396,63 @@ export function SettingsView() {
               افزودن
             </button>
           </div>
+        </div>
+      </div>
+
+      {/* Waiter / Android Order-Taker Profiles */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div>
+          <h2 className="text-sm font-bold text-slate-900">مدیریت سفارش‌گیران اندروید و سالن‌داران</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            نام سفارش‌گیر انتخاب‌شده روی فیش‌های آشپزخانه، کانترها و گزارش فروش ثبت می‌شود.
+          </p>
+        </div>
+        <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+          {db.waiters.map((w) => (
+            <div key={w.id} className="px-4 py-3 flex items-center justify-between text-xs bg-white">
+              <div>
+                <span className="font-bold text-slate-900">{w.name}</span>
+                <span className="text-slate-400 mx-1.5">·</span>
+                <span className="text-slate-600">{w.role}</span>
+              </div>
+              <button
+                onClick={() => deleteWaiter(w.id)}
+                className="p-1.5 text-slate-400 hover:text-red-700 cursor-pointer"
+                title="حذف سفارش‌گیر"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
+          ))}
+        </div>
+        <div className="flex flex-wrap gap-2 text-xs">
+          <input
+            type="text"
+            value={newWaiterName}
+            onChange={(e) => setNewWaiterName(e.target.value)}
+            placeholder="نام و نام خانوادگی سالن‌دار"
+            className="flex-1 min-w-[200px] h-10 px-3 border border-slate-200 rounded-lg"
+          />
+          <select
+            value={newWaiterRole}
+            onChange={(e) => setNewWaiterRole(e.target.value as WaiterProfile['role'])}
+            className="h-10 px-3 border border-slate-200 rounded-lg bg-white"
+          >
+            <option value="سالن‌دار">سالن‌دار</option>
+            <option value="سرگارسون">سرگارسون</option>
+            <option value="مدیر سالن">مدیر سالن</option>
+          </select>
+          <button
+            onClick={() => {
+              if (!newWaiterName.trim()) return;
+              addWaiter({ name: newWaiterName.trim(), role: newWaiterRole, pinCode: '1234', active: true });
+              setNewWaiterName('');
+            }}
+            className="h-10 px-4 font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            افزودن
+          </button>
         </div>
       </div>
 

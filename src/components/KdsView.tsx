@@ -3,6 +3,7 @@ import { Check, Printer, RotateCcw } from 'lucide-react';
 import { useRestaurant } from '../context/RestaurantContext';
 import type { TicketStatus } from '../types/restaurant';
 import {
+  AMENDMENT_TYPE_LABELS,
   formatMinutesAgo,
   formatNumber,
   ORDER_SOURCE_LABELS,
@@ -103,8 +104,23 @@ export function KdsView() {
             return (
               <div
                 key={ticket.id}
-                className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
+                className={`bg-white border rounded-xl overflow-hidden flex flex-col ${
+                  ticket.isAmendment ? 'border-amber-500 ring-1 ring-amber-400/50' : 'border-slate-200'
+                }`}
               >
+                {/* Amendment / Reprint Alert Header */}
+                {ticket.isAmendment && (
+                  <div className="bg-amber-100 border-b border-amber-300 px-4 py-2 text-[11px] font-extrabold text-amber-950">
+                    فاکتور اصلاحی — نسخه {formatNumber(ticket.revisionNumber || 2)}
+                    {ticket.amendedBy ? ` · ${ticket.amendedBy}` : ''}
+                  </div>
+                )}
+                {!ticket.isAmendment && ticket.printCount > 1 && (
+                  <div className="bg-slate-200 border-b border-slate-300 px-4 py-1.5 text-[11px] font-bold text-slate-800">
+                    چاپ مجدد (بار {formatNumber(ticket.printCount)}) — بدون پخت تکراری
+                  </div>
+                )}
+
                 {/* Ticket Header */}
                 <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/80 flex items-start justify-between gap-2">
                   <div>
@@ -120,6 +136,7 @@ export function KdsView() {
                       {ticket.stationName}
                       <span className="text-slate-400 mx-1">·</span>
                       {ticket.tableName || ORDER_TYPE_LABELS[ticket.orderType]}
+                      {ticket.courierName ? ` (${ticket.courierName})` : ''}
                     </div>
                   </div>
                   <div className="text-left">
@@ -141,6 +158,43 @@ export function KdsView() {
                     </div>
                   </div>
                 </div>
+
+                {/* Amendment Diff Summary */}
+                {ticket.isAmendment && (ticket.amendmentChanges?.length || 0) > 0 && (
+                  <div className="px-4 py-2.5 bg-amber-50/70 border-b border-amber-200 space-y-1 text-[11px] text-amber-950">
+                    {ticket.amendmentChanges!.map((ch, idx) => (
+                      <div key={idx} className="leading-snug">
+                        <span className="font-extrabold">
+                          {ch.type === 'added' ? '+ ' : ch.type === 'removed' ? '− ' : '✎ '}
+                          {AMENDMENT_TYPE_LABELS[ch.type]}:
+                        </span>{' '}
+                        <span className="font-bold">{ch.itemName}</span>
+                        {ch.type === 'qty_changed' && (
+                          <span className="tabular-nums font-extrabold">
+                            {' '}
+                            ({formatNumber(ch.oldQty || 0)} ← {formatNumber(ch.newQty || 0)})
+                          </span>
+                        )}
+                        {ch.type === 'added' && ch.newQty !== undefined && (
+                          <span className="tabular-nums"> ×{formatNumber(ch.newQty)}</span>
+                        )}
+                        {ch.type === 'removed' && ch.oldQty !== undefined && (
+                          <span className="line-through tabular-nums"> ×{formatNumber(ch.oldQty)}</span>
+                        )}
+                        {ch.type === 'note_changed' && (
+                          <span className="block text-[10px] text-amber-900 pr-2">
+                            یادداشت جدید: «{ch.newNote || '—'}»
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                    {ticket.amendmentReason && (
+                      <div className="text-[10px] font-semibold text-amber-900 pt-0.5">
+                        علت: {ticket.amendmentReason}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Items List */}
                 <div className="p-4 flex-1 space-y-2.5">
