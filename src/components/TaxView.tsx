@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Download, Plus, Send, X } from 'lucide-react';
+import { Download, Plus, Printer, Send, X } from 'lucide-react';
 import { useRestaurant } from '../context/RestaurantContext';
 import {
   downloadCsv,
@@ -9,11 +9,13 @@ import {
   TAX_STATUS_LABELS,
   todayIsoDate,
 } from '../utils/format';
+import { DocumentLayoutModal } from './DocumentLayoutModal';
 
 export function TaxView() {
-  const { db, updateTaxInvoiceStatus, addTaxPurchase, updateSettings } = useRestaurant();
+  const { db, activeBranchId, updateTaxInvoiceStatus, addTaxPurchase, updateSettings } = useRestaurant();
   const [tab, setTab] = useState<'invoices' | 'purchases' | 'profile'>('invoices');
   const [purchaseOpen, setPurchaseOpen] = useState(false);
+  const [printTaxId, setPrintTaxId] = useState<string | null>(null);
 
   // Purchase form
   const [invNum, setInvNum] = useState('');
@@ -37,15 +39,25 @@ export function TaxView() {
     }
   );
 
+  const visibleInvoices = useMemo(
+    () =>
+      db.taxInvoices.filter(
+        (i) =>
+          !i.isHidden &&
+          (activeBranchId === 'all' || !i.branchId || i.branchId === activeBranchId)
+      ),
+    [db.taxInvoices, activeBranchId]
+  );
+
   const summary = useMemo(() => {
-    const activeInvoices = db.taxInvoices.filter((i) => i.status !== 'cancelled');
+    const activeInvoices = visibleInvoices.filter((i) => i.status !== 'cancelled');
     const outputVat = activeInvoices.reduce((s, i) => s + i.vatAmount, 0);
     const totalTaxableSales = activeInvoices.reduce((s, i) => s + i.taxableAmount, 0);
     const inputVatCredit = db.taxPurchases.reduce((s, p) => s + p.vatAmount, 0);
     const totalTaxablePurchases = db.taxPurchases.reduce((s, p) => s + p.taxableAmount, 0);
     const netPayable = outputVat - inputVatCredit;
-    const draftCount = db.taxInvoices.filter((i) => i.status === 'draft').length;
-    const sentCount = db.taxInvoices.filter((i) => i.status === 'sent').length;
+    const draftCount = visibleInvoices.filter((i) => i.status === 'draft').length;
+    const sentCount = visibleInvoices.filter((i) => i.status === 'sent').length;
     return {
       outputVat,
       totalTaxableSales,
@@ -55,7 +67,7 @@ export function TaxView() {
       draftCount,
       sentCount,
     };
-  }, [db.taxInvoices, db.taxPurchases]);
+  }, [visibleInvoices, db.taxPurchases]);
 
   const handleSavePurchase = () => {
     const amount = Number(taxable) || 0;
@@ -222,7 +234,7 @@ export function TaxView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {db.taxInvoices.map((inv) => (
+                {visibleInvoices.map((inv) => (
                   <tr key={inv.id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-4">
                       <div className="font-mono text-[11px] font-bold text-slate-900" dir="ltr">
@@ -257,22 +269,31 @@ export function TaxView() {
                       </span>
                     </td>
                     <td className="py-3 px-4 text-center">
-                      {inv.status === 'draft' && (
-                        <div className="flex justify-center gap-1.5">
-                          <button
-                            onClick={() => updateTaxInvoiceStatus(inv.id, 'sent')}
-                            className="h-7 px-2.5 text-[11px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer"
-                          >
-                            ثبت نهایی
-                          </button>
-                          <button
-                            onClick={() => updateTaxInvoiceStatus(inv.id, 'cancelled')}
-                            className="h-7 px-2 text-[11px] font-medium text-red-700 bg-red-50 rounded cursor-pointer"
-                          >
-                            ابطال
-                          </button>
-                        </div>
-                      )}
+                      <div className="flex justify-center gap-1.5">
+                        <button
+                          onClick={() => setPrintTaxId(inv.id)}
+                          className="h-7 px-2 text-[11px] font-semibold bg-white border border-slate-200 rounded hover:bg-slate-100 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Printer className="w-3 h-3" />
+                          چاپ
+                        </button>
+                        {inv.status === 'draft' && (
+                          <>
+                            <button
+                              onClick={() => updateTaxInvoiceStatus(inv.id, 'sent')}
+                              className="h-7 px-2.5 text-[11px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded cursor-pointer"
+                            >
+                              ثبت نهایی
+                            </button>
+                            <button
+                              onClick={() => updateTaxInvoiceStatus(inv.id, 'cancelled')}
+                              className="h-7 px-2 text-[11px] font-medium text-red-700 bg-red-50 rounded cursor-pointer"
+                            >
+                              ابطال
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -481,6 +502,15 @@ export function TaxView() {
             </div>
           </div>
         </div>
+      )}
+
+      {printTaxId && (
+        <DocumentLayoutModal
+          docKind="tax_invoice"
+          docId={printTaxId}
+          initialMode="view"
+          onClose={() => setPrintTaxId(null)}
+        />
       )}
     </div>
   );

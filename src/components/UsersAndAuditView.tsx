@@ -6,13 +6,12 @@ import {
   Plus,
   ShieldCheck,
   Trash2,
-  UserCheck,
   Users,
   X,
   XCircle,
 } from 'lucide-react';
 import { useRestaurant } from '../context/RestaurantContext';
-import type { SystemUser, UserPermissions, UserRole } from '../types/restaurant';
+import type { SystemUser, UserRole } from '../types/restaurant';
 import {
   formatDateTime,
   formatNumber,
@@ -20,82 +19,15 @@ import {
   USER_ROLE_LABELS,
   VOID_STATUS_LABELS,
 } from '../utils/format';
+import { DEFAULT_PERMS_BY_ROLE, PERMISSION_LABELS } from '../utils/permissions';
 
 type TabId = 'voids' | 'users' | 'audit';
-
-const DEFAULT_PERMS_BY_ROLE: Record<UserRole, UserPermissions> = {
-  admin: {
-    canViewReports: true,
-    canEditMenu: true,
-    canManageInventory: true,
-    canAccessAccounting: true,
-    canManageFestivals: true,
-    canApproveVoid: true,
-    canManageUsers: true,
-  },
-  manager: {
-    canViewReports: true,
-    canEditMenu: true,
-    canManageInventory: true,
-    canAccessAccounting: true,
-    canManageFestivals: true,
-    canApproveVoid: true,
-    canManageUsers: false,
-  },
-  accountant: {
-    canViewReports: true,
-    canEditMenu: false,
-    canManageInventory: false,
-    canAccessAccounting: true,
-    canManageFestivals: false,
-    canApproveVoid: false,
-    canManageUsers: false,
-  },
-  warehouse: {
-    canViewReports: false,
-    canEditMenu: false,
-    canManageInventory: true,
-    canAccessAccounting: false,
-    canManageFestivals: false,
-    canApproveVoid: false,
-    canManageUsers: false,
-  },
-  cashier: {
-    canViewReports: false,
-    canEditMenu: false,
-    canManageInventory: false,
-    canAccessAccounting: false,
-    canManageFestivals: false,
-    canApproveVoid: false,
-    canManageUsers: false,
-  },
-  waiter: {
-    canViewReports: false,
-    canEditMenu: false,
-    canManageInventory: false,
-    canAccessAccounting: false,
-    canManageFestivals: false,
-    canApproveVoid: false,
-    canManageUsers: false,
-  },
-};
-
-const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
-  { key: 'canViewReports', label: 'مشاهده گزارش‌ها و سود و زیان' },
-  { key: 'canEditMenu', label: 'ویرایش منو، غذا و دسته‌بندی' },
-  { key: 'canManageInventory', label: 'مدیریت انبار، کالا و انبارگردانی' },
-  { key: 'canAccessAccounting', label: 'دسترسی به حسابداری و دریافت/پرداخت' },
-  { key: 'canManageFestivals', label: 'ایجاد و مدیریت جشنواره‌ها' },
-  { key: 'canApproveVoid', label: 'تأیید ابطال و حذف فاکتور (مدیریت)' },
-  { key: 'canManageUsers', label: 'مدیریت کاربران و تعیین دسترسی‌ها' },
-];
 
 export function UsersAndAuditView() {
   const {
     db,
     activeUser,
-    switchActiveUser,
-    upsertUser,
+    saveUserWithPassword,
     deleteUser,
     requestOrderVoid,
     reviewVoidRequest,
@@ -105,11 +37,14 @@ export function UsersAndAuditView() {
   const [tab, setTab] = useState<TabId>('voids');
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editingUserId, setEditingUserId] = useState<string | undefined>(undefined);
+  const [savingUser, setSavingUser] = useState(false);
+  const [userFormError, setUserFormError] = useState<string | null>(null);
   const [userForm, setUserForm] = useState({
     fullName: '',
     username: '',
     role: 'cashier' as UserRole,
-    pinCode: '1234',
+    password: '',
+    pinCode: '',
     active: true,
     permissions: DEFAULT_PERMS_BY_ROLE.cashier,
   });
@@ -130,11 +65,13 @@ export function UsersAndAuditView() {
 
   const openNewUser = () => {
     setEditingUserId(undefined);
+    setUserFormError(null);
     setUserForm({
       fullName: '',
       username: '',
       role: 'cashier',
-      pinCode: '1234',
+      password: '',
+      pinCode: '',
       active: true,
       permissions: { ...DEFAULT_PERMS_BY_ROLE.cashier },
     });
@@ -143,33 +80,50 @@ export function UsersAndAuditView() {
 
   const openEditUser = (u: SystemUser) => {
     setEditingUserId(u.id);
+    setUserFormError(null);
     setUserForm({
       fullName: u.fullName,
       username: u.username,
       role: u.role,
-      pinCode: u.pinCode,
+      password: '',
+      pinCode: '',
       active: u.active,
       permissions: { ...u.permissions },
     });
     setUserModalOpen(true);
   };
 
-  const saveUser = (e: React.FormEvent) => {
+  const saveUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    setUserFormError(null);
     if (!userForm.fullName.trim() || !userForm.username.trim()) {
-      notify('نام کامل و نام کاربری الزامی است.', 'error');
+      setUserFormError('نام کامل و نام کاربری الزامی است.');
       return;
     }
-    upsertUser({
-      id: editingUserId,
-      fullName: userForm.fullName.trim(),
-      username: userForm.username.trim(),
-      role: userForm.role,
-      pinCode: userForm.pinCode.trim() || '1234',
-      active: userForm.active,
-      permissions: userForm.permissions,
-    });
-    setUserModalOpen(false);
+    if (!editingUserId && userForm.password.length < 4) {
+      setUserFormError('برای کاربر جدید حداقل ۴ کاراکتر رمز عبور وارد کنید.');
+      return;
+    }
+    setSavingUser(true);
+    try {
+      const res = await saveUserWithPassword({
+        id: editingUserId,
+        fullName: userForm.fullName.trim(),
+        username: userForm.username.trim(),
+        role: userForm.role,
+        password: userForm.password || undefined,
+        pinCode: userForm.pinCode || undefined,
+        active: userForm.active,
+        permissions: userForm.permissions,
+      });
+      if (!res.ok) {
+        setUserFormError(res.error || 'خطا در ذخیره اطلاعات کاربر.');
+        return;
+      }
+      setUserModalOpen(false);
+    } finally {
+      setSavingUser(false);
+    }
   };
 
   const handleSubmitVoidRequest = (e: React.FormEvent) => {
@@ -430,22 +384,15 @@ export function UsersAndAuditView() {
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
                       {USER_ROLE_LABELS[u.role]} · <span className="font-mono" dir="ltr">@{u.username}</span>
+                      {u.lastLoginAt && ` · آخرین ورود: ${formatDateTime(u.lastLoginAt)}`}
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
-                    {!isCurrent && (
-                      <button
-                        onClick={() => switchActiveUser(u.id)}
-                        className="h-8 px-2.5 text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <UserCheck className="w-3.5 h-3.5" />
-                        ورود به‌عنوان این کاربر
-                      </button>
-                    )}
                     {activeUser.permissions.canManageUsers && (
                       <>
                         <button
                           onClick={() => openEditUser(u)}
+                          title="ویرایش کاربر و رمز"
                           className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
                         >
                           <Edit3 className="w-4 h-4" />
@@ -453,6 +400,7 @@ export function UsersAndAuditView() {
                         {!isCurrent && db.users.length > 1 && (
                           <button
                             onClick={() => deleteUser(u.id)}
+                            title="حذف کاربر"
                             className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -462,11 +410,16 @@ export function UsersAndAuditView() {
                     )}
                   </div>
                 </div>
-                <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-600">
-                  دسترسی‌های فعال ({formatNumber(permCount)} از {formatNumber(PERMISSION_LABELS.length)}):{' '}
-                  {PERMISSION_LABELS.filter((p) => u.permissions[p.key])
-                    .map((p) => p.label.split(' ')[0] + ' ' + (p.label.split(' ')[1] || ''))
-                    .join(' · ') || 'فقط ثبت سفارش صندوق'}
+                <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                  <span>
+                    دسترسی‌های فعال ({formatNumber(permCount)} از {formatNumber(PERMISSION_LABELS.length)}):{' '}
+                    {PERMISSION_LABELS.filter((p) => u.permissions[p.key])
+                      .map((p) => p.label.split(' ')[0] + ' ' + (p.label.split(' ')[1] || ''))
+                      .join(' · ') || 'فقط ثبت سفارش صندوق'}
+                  </span>
+                  <span className={u.active ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+                    {u.active ? 'فعال در SQL' : 'غیرفعال'}
+                  </span>
                 </div>
               </div>
             );
@@ -517,6 +470,11 @@ export function UsersAndAuditView() {
               </button>
             </div>
             <div className="p-5 space-y-4 overflow-y-auto text-xs">
+              {userFormError && (
+                <div className="px-3 py-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 font-semibold">
+                  {userFormError}
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">نام و نام خانوادگی</label>
@@ -542,9 +500,41 @@ export function UsersAndAuditView() {
                   </select>
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">کد پین ورود سریع</label>
-                  <input dir="ltr" value={userForm.pinCode} onChange={(e) => setUserForm((f) => ({ ...f, pinCode: e.target.value }))} className="w-full h-9 px-3 border border-slate-200 rounded-lg font-mono" />
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {editingUserId ? 'رمز عبور جدید (اختیاری)' : 'رمز عبور'}
+                  </label>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    required={!editingUserId}
+                    placeholder={editingUserId ? 'بدون تغییر' : 'حداقل ۴ کاراکتر'}
+                    value={userForm.password}
+                    onChange={(e) => setUserForm((f) => ({ ...f, password: e.target.value }))}
+                    className="w-full h-9 px-3 border border-slate-200 rounded-lg font-mono"
+                  />
                 </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {editingUserId ? 'کد پین جدید (اختیاری)' : 'کد پین ورود سریع'}
+                  </label>
+                  <input
+                    dir="ltr"
+                    inputMode="numeric"
+                    placeholder={editingUserId ? 'بدون تغییر' : '۴ تا ۸ رقم'}
+                    value={userForm.pinCode}
+                    onChange={(e) => setUserForm((f) => ({ ...f, pinCode: e.target.value.replace(/\D/g, '').slice(0, 8) }))}
+                    className="w-full h-9 px-3 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <label className="flex items-center gap-2.5 pt-5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={userForm.active}
+                    onChange={(e) => setUserForm((f) => ({ ...f, active: e.target.checked }))}
+                    className="accent-teal-700 w-4 h-4 rounded"
+                  />
+                  <span className="font-semibold text-slate-700">حساب کاربری فعال باشد</span>
+                </label>
               </div>
               <div className="space-y-2 pt-2 border-t border-slate-100">
                 <div className="font-bold text-slate-800">دسترسی‌های مجاز</div>
@@ -568,7 +558,9 @@ export function UsersAndAuditView() {
             </div>
             <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex justify-end gap-2 shrink-0">
               <button type="button" onClick={() => setUserModalOpen(false)} className="h-9 px-4 text-xs font-semibold bg-white border border-slate-200 rounded-lg cursor-pointer">انصراف</button>
-              <button type="submit" className="h-9 px-5 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer">ذخیره کاربر</button>
+              <button type="submit" disabled={savingUser} className="h-9 px-5 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 rounded-lg cursor-pointer">
+                {savingUser ? 'در حال ذخیره...' : 'ذخیره در SQL'}
+              </button>
             </div>
           </form>
         </div>

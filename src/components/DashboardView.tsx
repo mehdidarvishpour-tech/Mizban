@@ -16,10 +16,15 @@ interface DashboardViewProps {
 }
 
 export function DashboardView({ onNavigate }: DashboardViewProps) {
-  const { db, openPrintPreview } = useRestaurant();
+  const { db, activeBranchId, openPrintPreview } = useRestaurant();
 
   const metrics = useMemo(() => {
-    const activeOrders = db.orders.filter((o) => o.status !== 'cancelled');
+    const activeOrders = db.orders.filter(
+      (o) =>
+        o.status !== 'cancelled' &&
+        !o.isHidden &&
+        (activeBranchId === 'all' || !o.branchId || o.branchId === activeBranchId)
+    );
     const totalRevenue = activeOrders.reduce((s, o) => s + o.total, 0);
     const totalCost = activeOrders.reduce((s, o) => s + o.totalCost, 0);
     const grossProfit = Math.max(0, totalRevenue - totalCost);
@@ -87,7 +92,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
       sourceMap,
       topDishes,
     };
-  }, [db]);
+  }, [db, activeBranchId]);
 
   const handleOpenOrderTickets = (orderId: string) => {
     const tickets = db.tickets.filter((t) => t.orderId === orderId);
@@ -256,7 +261,14 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {db.orders.slice(0, 7).map((order) => (
+                {db.orders
+                  .filter(
+                    (o) =>
+                      !o.isHidden &&
+                      (activeBranchId === 'all' || !o.branchId || o.branchId === activeBranchId)
+                  )
+                  .slice(0, 7)
+                  .map((order) => (
                   <tr key={order.id} className="hover:bg-slate-50/70 transition-colors">
                     <td className="py-3 px-4 font-mono font-semibold text-slate-900">
                       #{order.orderNumber}

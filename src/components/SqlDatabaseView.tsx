@@ -57,6 +57,10 @@ const SAMPLE_QUERIES = [
     label: 'تسویه حساب با پیک‌ها',
     sql: `SELECT settlement_number, settlement_date, courier_name, order_count, collected_invoice_total, total_delivery_fees, net_amount, direction FROM courier_settlements ORDER BY settlement_date DESC;`,
   },
+  {
+    label: 'کاربران سیستم و آخرین ورود',
+    sql: `SELECT username, full_name, role, active, can_approve_void, can_manage_users, created_at, last_login_at FROM system_users ORDER BY username;`,
+  },
 ];
 
 interface QueryResult {

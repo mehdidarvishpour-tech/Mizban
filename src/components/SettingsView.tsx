@@ -13,6 +13,8 @@ export function SettingsView() {
     sendTestPrint,
     addWaiter,
     deleteWaiter,
+    addPresetFoodNote,
+    deletePresetFoodNote,
     exportBackupJson,
     importBackupJson,
     resetDemoData,
@@ -20,6 +22,7 @@ export function SettingsView() {
 
   const [newWaiterName, setNewWaiterName] = useState('');
   const [newWaiterRole, setNewWaiterRole] = useState<WaiterProfile['role']>('سالن‌دار');
+  const [newFoodNote, setNewFoodNote] = useState('');
 
   const [form, setForm] = useState(db.settings);
   const [newStationName, setNewStationName] = useState('');
@@ -168,6 +171,257 @@ export function SettingsView() {
             className="h-10 px-6 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg cursor-pointer"
           >
             ذخیره تنظیمات
+          </button>
+        </div>
+      </div>
+
+      {/* Table Occupancy Overtime & Live Music Fee */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">محاسبه ساعت اشغال میز و هزینه مازاد</h2>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                پس از گذشت زمان مجاز، هزینه مازاد به صورت خودکار در تسویه میز محاسبه می‌شود.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(form.tableOccupancySettings?.enabled)}
+                onChange={(e) => {
+                  const next = {
+                    enabled: e.target.checked,
+                    freeMinutes: form.tableOccupancySettings?.freeMinutes ?? 90,
+                    extraBlockMinutes: form.tableOccupancySettings?.extraBlockMinutes ?? 30,
+                    extraFeePerBlock: form.tableOccupancySettings?.extraFeePerBlock ?? 120000,
+                  };
+                  setForm({ ...form, tableOccupancySettings: next });
+                  updateSettings({ tableOccupancySettings: next });
+                }}
+                className="accent-teal-700 w-4 h-4"
+              />
+              فعال
+            </label>
+          </div>
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">زمان مجاز (دقیقه)</label>
+              <input
+                type="number"
+                min={0}
+                value={form.tableOccupancySettings?.freeMinutes ?? 90}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    tableOccupancySettings: {
+                      enabled: form.tableOccupancySettings?.enabled ?? true,
+                      freeMinutes: Math.max(0, Number(e.target.value) || 0),
+                      extraBlockMinutes: form.tableOccupancySettings?.extraBlockMinutes ?? 30,
+                      extraFeePerBlock: form.tableOccupancySettings?.extraFeePerBlock ?? 120000,
+                    },
+                  })
+                }
+                className="w-full h-9 px-3 border border-slate-200 rounded-lg tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">هر بازه مازاد (دقیقه)</label>
+              <input
+                type="number"
+                min={5}
+                value={form.tableOccupancySettings?.extraBlockMinutes ?? 30}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    tableOccupancySettings: {
+                      enabled: form.tableOccupancySettings?.enabled ?? true,
+                      freeMinutes: form.tableOccupancySettings?.freeMinutes ?? 90,
+                      extraBlockMinutes: Math.max(5, Number(e.target.value) || 30),
+                      extraFeePerBlock: form.tableOccupancySettings?.extraFeePerBlock ?? 120000,
+                    },
+                  })
+                }
+                className="w-full h-9 px-3 border border-slate-200 rounded-lg tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">تعرفه بازه (تومان)</label>
+              <input
+                type="number"
+                min={0}
+                value={form.tableOccupancySettings?.extraFeePerBlock ?? 120000}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    tableOccupancySettings: {
+                      enabled: form.tableOccupancySettings?.enabled ?? true,
+                      freeMinutes: form.tableOccupancySettings?.freeMinutes ?? 90,
+                      extraBlockMinutes: form.tableOccupancySettings?.extraBlockMinutes ?? 30,
+                      extraFeePerBlock: Math.max(0, Number(e.target.value) || 0),
+                    },
+                  })
+                }
+                className="w-full h-9 px-3 border border-slate-200 rounded-lg tabular-nums"
+              />
+            </div>
+          </div>
+          <button
+            onClick={() => updateSettings({ tableOccupancySettings: form.tableOccupancySettings })}
+            className="h-9 px-4 font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+          >
+            ذخیره قانون زمان اشغال میز
+          </button>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">ورودی موسیقی زنده</h2>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                در ثبت سفارش سالن و تسویه میز به ازای تعداد نفرات محاسبه و در سند فروش ثبت می‌شود.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(form.liveMusicSettings?.enabled)}
+                onChange={(e) => {
+                  const next = {
+                    enabled: e.target.checked,
+                    title: form.liveMusicSettings?.title ?? 'ورودی موسیقی زنده شبانه',
+                    feePerPerson: form.liveMusicSettings?.feePerPerson ?? 150000,
+                    applyDefaultInDineIn: form.liveMusicSettings?.applyDefaultInDineIn ?? false,
+                  };
+                  setForm({ ...form, liveMusicSettings: next });
+                  updateSettings({ liveMusicSettings: next });
+                }}
+                className="accent-teal-700 w-4 h-4"
+              />
+              فعال
+            </label>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">عنوان روی فاکتور</label>
+              <input
+                type="text"
+                value={form.liveMusicSettings?.title ?? 'ورودی موسیقی زنده شبانه'}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    liveMusicSettings: {
+                      enabled: form.liveMusicSettings?.enabled ?? true,
+                      title: e.target.value,
+                      feePerPerson: form.liveMusicSettings?.feePerPerson ?? 150000,
+                      applyDefaultInDineIn: form.liveMusicSettings?.applyDefaultInDineIn ?? false,
+                    },
+                  })
+                }
+                className="w-full h-9 px-3 border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">مبلغ هر نفر (تومان)</label>
+              <input
+                type="number"
+                min={0}
+                value={form.liveMusicSettings?.feePerPerson ?? 150000}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    liveMusicSettings: {
+                      enabled: form.liveMusicSettings?.enabled ?? true,
+                      title: form.liveMusicSettings?.title ?? 'ورودی موسیقی زنده شبانه',
+                      feePerPerson: Math.max(0, Number(e.target.value) || 0),
+                      applyDefaultInDineIn: form.liveMusicSettings?.applyDefaultInDineIn ?? false,
+                    },
+                  })
+                }
+                className="w-full h-9 px-3 border border-slate-200 rounded-lg tabular-nums"
+              />
+            </div>
+          </div>
+          <label className="inline-flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(form.liveMusicSettings?.applyDefaultInDineIn)}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  liveMusicSettings: {
+                    enabled: form.liveMusicSettings?.enabled ?? true,
+                    title: form.liveMusicSettings?.title ?? 'ورودی موسیقی زنده شبانه',
+                    feePerPerson: form.liveMusicSettings?.feePerPerson ?? 150000,
+                    applyDefaultInDineIn: e.target.checked,
+                  },
+                })
+              }
+              className="accent-teal-700 w-3.5 h-3.5"
+            />
+            به‌صورت پیش‌فرض در سفارش‌های سالن فعال باشد
+          </label>
+          <div>
+            <button
+              onClick={() => updateSettings({ liveMusicSettings: form.liveMusicSettings })}
+              className="h-9 px-4 font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+            >
+              ذخیره تنظیمات موسیقی زنده
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Reusable Preset Food Notes */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
+        <div>
+          <h2 className="text-sm font-bold text-slate-900">شرح‌های تکراری غذا (ارسال سریع به کانترها)</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            این عبارت‌ها در پوز و سفارش‌گیر اندروید به‌صورت دکمه‌های انتخاب سریع نمایش داده شده و روی فیش کانتر چاپ می‌شوند.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {db.presetFoodNotes.map((note) => (
+            <span
+              key={note}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-medium text-slate-800"
+            >
+              {note}
+              <button
+                type="button"
+                onClick={() => deletePresetFoodNote(note)}
+                className="text-slate-400 hover:text-red-600 cursor-pointer"
+                title="حذف شرح"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+        <div className="flex gap-2 max-w-md">
+          <input
+            type="text"
+            value={newFoodNote}
+            onChange={(e) => setNewFoodNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && newFoodNote.trim()) {
+                addPresetFoodNote(newFoodNote);
+                setNewFoodNote('');
+              }
+            }}
+            placeholder="افزودن شرح جدید (مثلاً برنج قالبی، بدون گوجه...)"
+            className="flex-1 h-10 px-3 border border-slate-200 rounded-lg"
+          />
+          <button
+            onClick={() => {
+              if (!newFoodNote.trim()) return;
+              addPresetFoodNote(newFoodNote);
+              setNewFoodNote('');
+            }}
+            className="h-10 px-4 font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            افزودن
           </button>
         </div>
       </div>

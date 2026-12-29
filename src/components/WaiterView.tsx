@@ -331,7 +331,33 @@ export function WaiterView() {
                   <div className="tabular-nums font-bold text-teal-800">{formatToman(l.unitPrice * l.quantity)}</div>
                 </div>
               ))}
-              <div className="pt-3">
+              <div className="pt-3 space-y-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {db.presetFoodNotes.slice(0, 8).map((pn) => {
+                    const active = orderNote.includes(pn);
+                    return (
+                      <button
+                        key={pn}
+                        type="button"
+                        onClick={() => {
+                          const parts = orderNote
+                            .split('،')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          const next = active ? parts.filter((s) => s !== pn) : [...parts, pn];
+                          setOrderNote(next.join('، '));
+                        }}
+                        className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border cursor-pointer ${
+                          active
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-teal-50'
+                        }`}
+                      >
+                        {pn}
+                      </button>
+                    );
+                  })}
+                </div>
                 <input
                   type="text"
                   value={orderNote}

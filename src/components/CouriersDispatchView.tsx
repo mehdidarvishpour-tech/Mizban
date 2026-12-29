@@ -86,6 +86,7 @@ export function CouriersDispatchView() {
   const [assignFee, setAssignFee] = useState('');
   const [assignAddress, setAssignAddress] = useState('');
   const [assignPayStatus, setAssignPayStatus] = useState<OrderPaymentStatus>('cod');
+  const [assignEta, setAssignEta] = useState('');
 
   // Amend Order Modal
   const [amendTarget, setAmendTarget] = useState<Order | null>(null);
@@ -174,6 +175,7 @@ export function CouriersDispatchView() {
     setAssignFee(String(order.deliveryFee ?? curObj?.defaultFee ?? 45000));
     setAssignAddress(order.deliveryAddress || '');
     setAssignPayStatus(order.paymentStatus || 'cod');
+    setAssignEta(order.estimatedDeliveryTime || '');
   };
 
   const handleSaveAssign = () => {
@@ -186,7 +188,8 @@ export function CouriersDispatchView() {
       assignCourierId,
       Number(assignFee) || 0,
       assignAddress,
-      assignPayStatus
+      assignPayStatus,
+      assignEta
     );
     setAssignTarget(null);
   };
@@ -534,6 +537,30 @@ export function CouriersDispatchView() {
                                   <span className="text-emerald-700 font-bold">تسویه پیک انجام شد</span>
                                 </>
                               )}
+                              {order.estimatedDeliveryTime && (
+                                <>
+                                  <span className="text-slate-300">·</span>
+                                  <span className="tabular-nums text-slate-700">
+                                    تحویل تخمینی: {order.estimatedDeliveryTime}
+                                  </span>
+                                </>
+                              )}
+                              {order.pickedUpAt && (
+                                <>
+                                  <span className="text-slate-300">·</span>
+                                  <span className="tabular-nums text-slate-500">
+                                    خروج پیک: {formatDateTime(order.pickedUpAt)}
+                                  </span>
+                                </>
+                              )}
+                              {order.deliveredAt && (
+                                <>
+                                  <span className="text-slate-300">·</span>
+                                  <span className="tabular-nums text-emerald-700">
+                                    تحویل: {formatDateTime(order.deliveredAt)}
+                                  </span>
+                                </>
+                              )}
                             </div>
                           )}
                         </div>
@@ -567,7 +594,17 @@ export function CouriersDispatchView() {
                           </div>
                           <div className="text-[10px] text-slate-400 tabular-nums">
                             ثبت: {formatDateTime(order.createdAt)}
+                            {order.settledAt ? ` · تسویه: ${formatDateTime(order.settledAt)}` : ''}
                           </div>
+                          {order.sqlDocNumber ? (
+                            <div className="text-[10px] font-mono text-emerald-700 font-bold">
+                              {order.sqlDocNumber}
+                            </div>
+                          ) : order.syncStatus === 'queued_offline' ? (
+                            <div className="text-[10px] text-amber-700 font-semibold">
+                              در انتظار شماره سند SQL
+                            </div>
+                          ) : null}
                         </div>
                       </div>
 
@@ -980,6 +1017,15 @@ export function CouriersDispatchView() {
                     <option value="unpaid">نسیه / تسویه‌نشده</option>
                   </select>
                 </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">ساعت تحویل تخمینی</label>
+                <input
+                  type="time"
+                  value={assignEta}
+                  onChange={(e) => setAssignEta(e.target.value)}
+                  className="w-full h-10 px-3 border border-slate-200 rounded-lg tabular-nums"
+                />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">نشانی تحویل</label>

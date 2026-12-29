@@ -70,3 +70,122 @@
     width: 58mm !important;
   }
 }
+
+/* Culinary login stage animations (compositor-only: transform & opacity) */
+@keyframes food-float {
+  0%, 100% {
+    transform: translate3d(0, 0px, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) rotate(1.8deg);
+  }
+}
+
+@keyframes food-float-alt {
+  0%, 100% {
+    transform: translate3d(0, 0px, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(0, 9px, 0) rotate(-1.8deg);
+  }
+}
+
+@keyframes food-spin-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes food-spin-reverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes food-ken-burns {
+  0% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: scale(1.07) translate3d(-1%, -1%, 0);
+  }
+  100% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes steam-rise {
+  0% {
+    transform: translate3d(0, 14px, 0) scaleX(0.95);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.42;
+  }
+  70% {
+    opacity: 0.18;
+  }
+  100% {
+    transform: translate3d(6px, -42px, 0) scaleX(1.12);
+    opacity: 0;
+  }
+}
+
+@keyframes login-shake {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  20%, 60% {
+    transform: translate3d(-6px, 0, 0);
+  }
+  40%, 80% {
+    transform: translate3d(6px, 0, 0);
+  }
+}
+
+.anim-food-float {
+  animation: food-float 6.5s ease-in-out infinite;
+}
+
+.anim-food-float-alt {
+  animation: food-float-alt 7.4s ease-in-out infinite;
+}
+
+.anim-food-orbit {
+  animation: food-spin-slow 44s linear infinite;
+}
+
+.anim-food-orbit-rev {
+  animation: food-spin-reverse 44s linear infinite;
+}
+
+.anim-food-zoom {
+  animation: food-ken-burns 12s ease-in-out infinite;
+}
+
+.anim-steam {
+  animation: steam-rise 3.8s ease-out infinite;
+}
+
+.anim-login-shake {
+  animation: login-shake 0.36s ease-in-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-food-float,
+  .anim-food-float-alt,
+  .anim-food-orbit,
+  .anim-food-orbit-rev,
+  .anim-food-zoom,
+  .anim-steam,
+  .anim-login-shake {
+    animation: none !important;
+  }
+}
+

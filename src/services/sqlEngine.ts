@@ -1,5 +1,12 @@
 import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js';
-import type { RestaurantDatabase } from '../types/restaurant';
+import type { RestaurantDatabase, SystemUser, UserPermissions, UserRole } from '../types/restaurant';
+import {
+  generateSalt,
+  generateSessionToken,
+  hashSecret,
+  verifySecret,
+} from '../utils/authCrypto';
+import { ELEVATED_ROLES } from '../utils/permissions';
 
 export const SQL_SCHEMA_DDL = `-- اسکیما کامل دیتابیس رابطه‌ای رستوران میزبان (سازگار با SQLite / PostgreSQL)
 CREATE TABLE IF NOT EXISTS accounts (
@@ -314,9 +321,31 @@ CREATE TABLE IF NOT EXISTS system_users (
   full_name TEXT NOT NULL,
   username TEXT NOT NULL UNIQUE,
   role TEXT NOT NULL,
+  password_hash TEXT,
+  password_salt TEXT,
+  pin_hash TEXT,
+  pin_salt TEXT,
   active INTEGER NOT NULL DEFAULT 1,
+  can_view_reports INTEGER NOT NULL DEFAULT 0,
+  can_edit_menu INTEGER NOT NULL DEFAULT 0,
+  can_manage_inventory INTEGER NOT NULL DEFAULT 0,
+  can_access_accounting INTEGER NOT NULL DEFAULT 0,
+  can_manage_festivals INTEGER NOT NULL DEFAULT 0,
   can_approve_void INTEGER NOT NULL DEFAULT 0,
-  can_manage_users INTEGER NOT NULL DEFAULT 0
+  can_manage_users INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT,
+  last_login_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  username TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  login_method TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES system_users(id)
 );
 
 CREATE TABLE IF NOT EXISTS void_requests (
@@ -701,7 +730,7 @@ export async function buildSqlDatabase(data: RestaurantDatabase): Promise<Databa
   stmtBm.free();
 
   const stmtSu = db.prepare(
-    'INSERT INTO system_users (id, full_name, username, role, active, can_approve_void, can_manage_users) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    'INSERT INTO system_users (id, full_name, username, role, password_hash, password_salt, pin_hash, pin_salt, active, can_view_reports, can_edit_menu, can_manage_inventory, can_access_accounting, can_manage_festivals, can_approve_void, can_manage_users, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
   );
   for (const u of data.users || []) {
     stmtSu.run([
@@ -709,9 +738,20 @@ export async function buildSqlDatabase(data: RestaurantDatabase): Promise<Databa
       u.fullName,
       u.username,
       u.role,
+      u.passwordHash || null,
+      u.passwordSalt || null,
+      u.pinHash || null,
+      u.pinSalt || null,
       u.active ? 1 : 0,
+      u.permissions.canViewReports ? 1 : 0,
+      u.permissions.canEditMenu ? 1 : 0,
+      u.permissions.canManageInventory ? 1 : 0,
+      u.permissions.canAccessAccounting ? 1 : 0,
+      u.permissions.canManageFestivals ? 1 : 0,
       u.permissions.canApproveVoid ? 1 : 0,
       u.permissions.canManageUsers ? 1 : 0,
+      u.createdAt || null,
+      u.lastLoginAt || null,
     ]);
   }
   stmtSu.free();
@@ -824,6 +864,7 @@ export async function generateSqlDumpText(data: RestaurantDatabase): Promise<str
     'treasury_vouchers',
     'bale_messages',
     'system_users',
+    'auth_sessions',
     'void_requests',
     'audit_logs',
     'couriers',
@@ -843,4 +884,354 @@ export async function generateSqlDumpText(data: RestaurantDatabase): Promise<str
 
   db.close();
   return parts.join('\n');
+}
+
+export async function ensureUsersHashed(users: SystemUser[]): Promise<{ users: SystemUser[]; changed: boolean }> {
+  let changed = false;
+  const out: SystemUser[] = [];
+  for (const u of users) {
+    const needsPwd = !u.passwordHash || !u.passwordSalt;
+    const needsPin = !u.pinHash || !u.pinSalt;
+    const hasPlainPin = Boolean(u.pinCode && u.pinCode.length > 0);
+    if (!needsPwd && !needsPin && !hasPlainPin) {
+      out.push(u);
+      continue;
+    }
+    changed = true;
+    const fallbackSecret = u.pinCode || '1234';
+    const passwordSalt = u.passwordSalt || generateSalt();
+    const passwordHash = u.passwordHash || (await hashSecret(fallbackSecret, passwordSalt));
+    const pinSalt = u.pinSalt || generateSalt();
+    const pinHash = u.pinHash || (await hashSecret(fallbackSecret, pinSalt));
+    out.push({
+      ...u,
+      pinCode: '',
+      passwordHash,
+      passwordSalt,
+      pinHash,
+      pinSalt,
+      createdAt: u.createdAt || new Date().toISOString(),
+    });
+  }
+  return { users: out, changed };
+}
+
+export interface SqlAuthResult {
+  ok: boolean;
+  user?: SystemUser;
+  sessionToken?: string;
+  error?: string;
+  sqlPreview?: string;
+  elapsedMs?: number;
+}
+
+function rowToSystemUser(row: Record<string, unknown>): SystemUser {
+  return {
+    id: String(row.id),
+    fullName: String(row.full_name),
+    username: String(row.username),
+    role: String(row.role) as UserRole,
+    pinCode: '',
+    passwordHash: row.password_hash ? String(row.password_hash) : undefined,
+    passwordSalt: row.password_salt ? String(row.password_salt) : undefined,
+    pinHash: row.pin_hash ? String(row.pin_hash) : undefined,
+    pinSalt: row.pin_salt ? String(row.pin_salt) : undefined,
+    active: Number(row.active) === 1,
+    permissions: {
+      canViewReports: Number(row.can_view_reports) === 1,
+      canEditMenu: Number(row.can_edit_menu) === 1,
+      canManageInventory: Number(row.can_manage_inventory) === 1,
+      canAccessAccounting: Number(row.can_access_accounting) === 1,
+      canManageFestivals: Number(row.can_manage_festivals) === 1,
+      canApproveVoid: Number(row.can_approve_void) === 1,
+      canManageUsers: Number(row.can_manage_users) === 1,
+    },
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    lastLoginAt: row.last_login_at ? String(row.last_login_at) : undefined,
+  };
+}
+
+export async function getSqlAuthStatus(data: RestaurantDatabase): Promise<{
+  connected: boolean;
+  userCount: number;
+  activeUserCount: number;
+  tableCount: number;
+}> {
+  const db = await buildSqlDatabase(data);
+  try {
+    const uRes = db.exec('SELECT COUNT(*), SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END) FROM system_users;');
+    const tRes = db.exec(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';`);
+    return {
+      connected: true,
+      userCount: Number(uRes[0]?.values[0]?.[0] || 0),
+      activeUserCount: Number(uRes[0]?.values[0]?.[1] || 0),
+      tableCount: Number(tRes[0]?.values[0]?.[0] || 0),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export async function authenticateWithPasswordSql(
+  data: RestaurantDatabase,
+  username: string,
+  password: string
+): Promise<SqlAuthResult> {
+  const t0 = performance.now();
+  const cleanUser = username.trim();
+  if (!cleanUser || !password) {
+    return { ok: false, error: 'نام کاربری و رمز عبور را وارد کنید.' };
+  }
+
+  const db = await buildSqlDatabase(data);
+  try {
+    const stmt = db.prepare(
+      'SELECT * FROM system_users WHERE LOWER(username) = LOWER(?) LIMIT 1;'
+    );
+    stmt.bind([cleanUser]);
+    const found = stmt.step();
+    if (!found) {
+      stmt.free();
+      return {
+        ok: false,
+        error: 'نام کاربری یا رمز عبور نادرست است.',
+        sqlPreview: 'SELECT * FROM system_users WHERE LOWER(username) = LOWER(?) LIMIT 1;',
+        elapsedMs: Number((performance.now() - t0).toFixed(1)),
+      };
+    }
+    const row = stmt.getAsObject();
+    stmt.free();
+
+    const user = rowToSystemUser(row);
+    if (!user.active) {
+      return { ok: false, error: 'این حساب کاربری غیرفعال شده است.' };
+    }
+
+    const valid = await verifySecret(password, user.passwordSalt, user.passwordHash);
+    if (!valid) {
+      return {
+        ok: false,
+        error: 'نام کاربری یا رمز عبور نادرست است.',
+        sqlPreview: 'SELECT * FROM system_users WHERE LOWER(username) = LOWER(?) LIMIT 1;',
+        elapsedMs: Number((performance.now() - t0).toFixed(1)),
+      };
+    }
+
+    const sessionToken = generateSessionToken();
+    const nowIso = new Date().toISOString();
+
+    const insStmt = db.prepare(
+      'INSERT INTO auth_sessions (token, user_id, username, full_name, role, login_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?);'
+    );
+    insStmt.run([sessionToken, user.id, user.username, user.fullName, user.role, 'password', nowIso]);
+    insStmt.free();
+
+    const updStmt = db.prepare('UPDATE system_users SET last_login_at = ? WHERE id = ?;');
+    updStmt.run([nowIso, user.id]);
+    updStmt.free();
+
+    return {
+      ok: true,
+      user: { ...user, lastLoginAt: nowIso },
+      sessionToken,
+      sqlPreview: 'SELECT * FROM system_users WHERE LOWER(username) = LOWER(?) LIMIT 1;',
+      elapsedMs: Number((performance.now() - t0).toFixed(1)),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export async function authenticateWithPinSql(
+  data: RestaurantDatabase,
+  userIdOrUsername: string,
+  pin: string
+): Promise<SqlAuthResult> {
+  const t0 = performance.now();
+  const identifier = userIdOrUsername.trim();
+  if (!identifier || !pin) {
+    return { ok: false, error: 'کاربر و کد پین را وارد کنید.' };
+  }
+
+  const db = await buildSqlDatabase(data);
+  try {
+    const stmt = db.prepare(
+      'SELECT * FROM system_users WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1;'
+    );
+    stmt.bind([identifier, identifier]);
+    const found = stmt.step();
+    if (!found) {
+      stmt.free();
+      return {
+        ok: false,
+        error: 'کاربر یا کد پین نادرست است.',
+        sqlPreview: 'SELECT * FROM system_users WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1;',
+        elapsedMs: Number((performance.now() - t0).toFixed(1)),
+      };
+    }
+    const row = stmt.getAsObject();
+    stmt.free();
+
+    const user = rowToSystemUser(row);
+    if (!user.active) {
+      return { ok: false, error: 'این حساب کاربری غیرفعال شده است.' };
+    }
+
+    const valid = await verifySecret(pin, user.pinSalt, user.pinHash);
+    if (!valid) {
+      return {
+        ok: false,
+        error: 'کاربر یا کد پین نادرست است.',
+        sqlPreview: 'SELECT * FROM system_users WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1;',
+        elapsedMs: Number((performance.now() - t0).toFixed(1)),
+      };
+    }
+
+    const sessionToken = generateSessionToken();
+    const nowIso = new Date().toISOString();
+    const insStmt = db.prepare(
+      'INSERT INTO auth_sessions (token, user_id, username, full_name, role, login_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?);'
+    );
+    insStmt.run([sessionToken, user.id, user.username, user.fullName, user.role, 'pin', nowIso]);
+    insStmt.free();
+
+    return {
+      ok: true,
+      user: { ...user, lastLoginAt: nowIso },
+      sessionToken,
+      sqlPreview: 'SELECT * FROM system_users WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1;',
+      elapsedMs: Number((performance.now() - t0).toFixed(1)),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export async function registerUserWithSql(
+  data: RestaurantDatabase,
+  input: {
+    fullName: string;
+    username: string;
+    password: string;
+    pinCode: string;
+    role: UserRole;
+    permissions: UserPermissions;
+    active?: boolean;
+    adminUsername?: string;
+    adminPassword?: string;
+    bypassAdminCheck?: boolean;
+  }
+): Promise<SqlAuthResult> {
+  const t0 = performance.now();
+  const fullName = input.fullName.trim();
+  const username = input.username.trim().toLowerCase();
+  const password = input.password;
+  const pin = input.pinCode.trim() || password;
+
+  if (!fullName || fullName.length < 2) {
+    return { ok: false, error: 'نام و نام خانوادگی معتبر وارد کنید.' };
+  }
+  if (!/^[a-zA-Z0-9._-]{3,32}$/.test(username)) {
+    return { ok: false, error: 'نام کاربری باید بین ۳ تا ۳۲ کاراکتر انگلیسی، عدد یا نقطه باشد.' };
+  }
+  if (!password || password.length < 4) {
+    return { ok: false, error: 'رمز عبور باید حداقل ۴ کاراکتر باشد.' };
+  }
+  if (!/^\d{4,8}$/.test(pin) && pin !== password) {
+    return { ok: false, error: 'کد پین ورود سریع باید ۴ تا ۸ رقم عددی باشد.' };
+  }
+
+  const db = await buildSqlDatabase(data);
+  try {
+    // 1. Check duplicate username using parameterized SQL
+    const dupStmt = db.prepare('SELECT COUNT(*) AS cnt FROM system_users WHERE LOWER(username) = LOWER(?);');
+    dupStmt.bind([username]);
+    dupStmt.step();
+    const dupCount = Number(dupStmt.getAsObject().cnt || 0);
+    dupStmt.free();
+    if (dupCount > 0) {
+      return { ok: false, error: 'این نام کاربری قبلاً در دیتابیس SQL ثبت شده است.' };
+    }
+
+    // 2. Guard elevated roles unless called by an authorized admin session or verified admin credentials
+    const adminCntRes = db.exec("SELECT COUNT(*) FROM system_users WHERE active = 1 AND can_manage_users = 1;");
+    const existingAdminCount = Number(adminCntRes[0]?.values[0]?.[0] || 0);
+    if (!input.bypassAdminCheck && existingAdminCount > 0 && ELEVATED_ROLES.includes(input.role)) {
+      const aUser = (input.adminUsername || '').trim();
+      const aPass = input.adminPassword || '';
+      if (!aUser || !aPass) {
+        return {
+          ok: false,
+          error: 'برای ایجاد نقش مدیریتی یا حسابداری، نام کاربری و رمز مدیر سیستم الزامی است.',
+        };
+      }
+      const aStmt = db.prepare(
+        'SELECT * FROM system_users WHERE LOWER(username) = LOWER(?) AND active = 1 AND can_manage_users = 1 LIMIT 1;'
+      );
+      aStmt.bind([aUser]);
+      const foundAdmin = aStmt.step();
+      if (!foundAdmin) {
+        aStmt.free();
+        return { ok: false, error: 'اطلاعات تأیید مدیر سیستم نادرست است.' };
+      }
+      const adminObj = rowToSystemUser(aStmt.getAsObject());
+      aStmt.free();
+      const adminOk = await verifySecret(aPass, adminObj.passwordSalt, adminObj.passwordHash);
+      if (!adminOk) {
+        return { ok: false, error: 'اطلاعات تأیید مدیر سیستم نادرست است.' };
+      }
+    }
+
+    const passwordSalt = generateSalt();
+    const passwordHash = await hashSecret(password, passwordSalt);
+    const pinSalt = generateSalt();
+    const pinHash = await hashSecret(pin, pinSalt);
+    const id = `usr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const nowIso = new Date().toISOString();
+    const active = input.active ?? true;
+
+    const insStmt = db.prepare(
+      'INSERT INTO system_users (id, full_name, username, role, password_hash, password_salt, pin_hash, pin_salt, active, can_view_reports, can_edit_menu, can_manage_inventory, can_access_accounting, can_manage_festivals, can_approve_void, can_manage_users, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);'
+    );
+    insStmt.run([
+      id,
+      fullName,
+      username,
+      input.role,
+      passwordHash,
+      passwordSalt,
+      pinHash,
+      pinSalt,
+      active ? 1 : 0,
+      input.permissions.canViewReports ? 1 : 0,
+      input.permissions.canEditMenu ? 1 : 0,
+      input.permissions.canManageInventory ? 1 : 0,
+      input.permissions.canAccessAccounting ? 1 : 0,
+      input.permissions.canManageFestivals ? 1 : 0,
+      input.permissions.canApproveVoid ? 1 : 0,
+      input.permissions.canManageUsers ? 1 : 0,
+      nowIso,
+      nowIso,
+    ]);
+    insStmt.free();
+
+    // Confirm row exists in SQLite
+    const verStmt = db.prepare('SELECT * FROM system_users WHERE id = ? LIMIT 1;');
+    verStmt.bind([id]);
+    verStmt.step();
+    const createdUser = rowToSystemUser(verStmt.getAsObject());
+    verStmt.free();
+
+    const sessionToken = generateSessionToken();
+
+    return {
+      ok: true,
+      user: createdUser,
+      sessionToken,
+      sqlPreview: 'INSERT INTO system_users (id, full_name, username, role, password_hash, ...) VALUES (?, ?, ?, ?, ?, ...);',
+      elapsedMs: Number((performance.now() - t0).toFixed(1)),
+    };
+  } finally {
+    db.close();
+  }
 }

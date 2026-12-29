@@ -221,6 +221,11 @@ export const JOURNAL_SOURCE_LABELS: Record<JournalEntrySource, string> = {
   waste: 'ضایعات انبار',
   void_reversal: 'سند معکوس ابطال فاکتور',
   courier_settlement: 'تسویه حساب با پیک',
+  sales_return: 'برگشت از فروش',
+  purchase_return: 'برگشت از خرید',
+  table_overtime: 'هزینه مازاد اشغال میز',
+  live_music: 'ورودی موسیقی زنده',
+  amendment: 'سند اصلاحی',
 };
 
 export const TAX_PATTERN_LABELS: Record<TaxInvoicePattern, string> = {
@@ -385,3 +390,123 @@ export function buildBaleInvoiceMessage(params: {
   return lines.join('\n');
 }
 
+export const ACCOUNT_LEVEL_LABELS: Record<'group' | 'general' | 'subsidiary' | 'detail', string> = {
+  group: 'گروه حساب',
+  general: 'حساب کل',
+  subsidiary: 'حساب معین',
+  detail: 'حساب تفصیلی',
+};
+
+export const CHEQUE_TYPE_LABELS: Record<'receivable' | 'payable', string> = {
+  receivable: 'چک دریافتنی',
+  payable: 'چک پرداختنی',
+};
+
+export const CHEQUE_STATUS_LABELS: Record<'pending' | 'deposited' | 'cleared' | 'bounced' | 'returned', string> = {
+  pending: 'در جریان / صندوق',
+  deposited: 'واگذارشده به بانک',
+  cleared: 'وصول / پاس‌شده',
+  bounced: 'برگشتی',
+  returned: 'عودت‌داده‌شده',
+};
+
+export const PRINT_DOC_TYPE_LABELS: Record<
+  'sale_invoice' | 'kitchen_ticket' | 'warehouse_voucher' | 'journal_entry' | 'treasury_voucher' | 'tax_invoice',
+  string
+> = {
+  sale_invoice: 'فاکتور فروش',
+  kitchen_ticket: 'فیش آشپزخانه',
+  warehouse_voucher: 'حواله و رسید انبار',
+  journal_entry: 'سند حسابداری دوطرفه',
+  treasury_voucher: 'قبض دریافت و پرداخت خزانه',
+  tax_invoice: 'صورتحساب مالیاتی (مودیان)',
+};
+
+export const WORKBENCH_KIND_LABELS: Record<
+  'journal_entry' | 'order' | 'treasury_voucher' | 'warehouse_doc' | 'purchase_order' | 'tax_invoice',
+  string
+> = {
+  journal_entry: 'سند حسابداری',
+  order: 'فاکتور فروش',
+  treasury_voucher: 'سند خزانه',
+  warehouse_doc: 'سند انبار (رسید/حواله)',
+  purchase_order: 'فاکتور خرید',
+  tax_invoice: 'صورتحساب مالیاتی',
+};
+
+export const SYNC_STATUS_LABELS: Record<'queued_offline' | 'sending' | 'committed' | 'failed', string> = {
+  queued_offline: 'در صف آفلاین',
+  sending: 'در حال ارسال به SQL',
+  committed: 'ثبت نهایی شده',
+  failed: 'خطا در ارسال',
+};
+
+export const SYNC_OP_KIND_LABELS: Record<
+  | 'order'
+  | 'table_settlement'
+  | 'journal_entry'
+  | 'warehouse_doc'
+  | 'purchase_order'
+  | 'treasury_voucher'
+  | 'tax_invoice'
+  | 'sales_return'
+  | 'purchase_return'
+  | 'tax_amendment'
+  | 'voucher_amendment'
+  | 'courier_settlement',
+  string
+> = {
+  order: 'سفارش / فاکتور فروش',
+  table_settlement: 'تسویه میز سالن',
+  journal_entry: 'سند حسابداری',
+  warehouse_doc: 'سند انبار (رسید/حواله)',
+  purchase_order: 'فاکتور خرید',
+  treasury_voucher: 'سند خزانه',
+  tax_invoice: 'صورتحساب مالیاتی',
+  sales_return: 'برگشت از فروش',
+  purchase_return: 'برگشت از خرید',
+  tax_amendment: 'اصلاحیه مالیاتی مودیان',
+  voucher_amendment: 'اصلاحیه حواله/سند انبار',
+  courier_settlement: 'تسویه پیک',
+};
+
+export const RETURN_TYPE_LABELS: Record<'sales_return' | 'purchase_return', string> = {
+  sales_return: 'برگشت از فروش',
+  purchase_return: 'برگشت از خرید',
+};
+
+export function calculateTableOvertimeFee(
+  seatedAtIso: string | undefined,
+  settings?: {
+    enabled: boolean;
+    freeMinutes: number;
+    extraBlockMinutes: number;
+    extraFeePerBlock: number;
+  },
+  nowMs = Date.now()
+): { elapsedMinutes: number; overtimeMinutes: number; blocks: number; fee: number } {
+  if (!seatedAtIso) return { elapsedMinutes: 0, overtimeMinutes: 0, blocks: 0, fee: 0 };
+  const startMs = new Date(seatedAtIso).getTime();
+  if (!Number.isFinite(startMs)) return { elapsedMinutes: 0, overtimeMinutes: 0, blocks: 0, fee: 0 };
+  const elapsedMinutes = Math.max(0, Math.floor((nowMs - startMs) / 60_000));
+  if (!settings || !settings.enabled) {
+    return { elapsedMinutes, overtimeMinutes: 0, blocks: 0, fee: 0 };
+  }
+  const overtimeMinutes = Math.max(0, elapsedMinutes - Math.max(0, settings.freeMinutes));
+  if (overtimeMinutes <= 0) {
+    return { elapsedMinutes, overtimeMinutes: 0, blocks: 0, fee: 0 };
+  }
+  const blockSize = Math.max(1, settings.extraBlockMinutes || 30);
+  const blocks = Math.ceil(overtimeMinutes / blockSize);
+  const fee = blocks * Math.max(0, settings.extraFeePerBlock || 0);
+  return { elapsedMinutes, overtimeMinutes, blocks, fee };
+}
+
+export function formatDurationMinutes(totalMinutes: number): string {
+  const safe = Math.max(0, Math.floor(totalMinutes));
+  const hrs = Math.floor(safe / 60);
+  const mins = safe % 60;
+  if (hrs === 0) return `${formatNumber(mins)} دقیقه`;
+  if (mins === 0) return `${formatNumber(hrs)} ساعت`;
+  return `${formatNumber(hrs)} ساعت و ${formatNumber(mins)} دقیقه`;
+}

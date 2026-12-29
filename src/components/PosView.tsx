@@ -1,9 +1,11 @@
 import { useMemo, useState } from 'react';
 import {
+  Clock,
   Gift,
   LayoutGrid,
   List,
   Minus,
+  Music,
   Plus,
   Printer,
   Rows3,
@@ -15,7 +17,14 @@ import {
 } from 'lucide-react';
 import { useRestaurant } from '../context/RestaurantContext';
 import type { MenuItem, OrderPaymentStatus, OrderType, PaymentMethod, PosDisplayMode } from '../types/restaurant';
-import { formatNumber, formatShortToman, formatToman, ORDER_TYPE_LABELS } from '../utils/format';
+import {
+  calculateTableOvertimeFee,
+  formatDurationMinutes,
+  formatNumber,
+  formatShortToman,
+  formatToman,
+  ORDER_TYPE_LABELS,
+} from '../utils/format';
 import { DishMedia } from './DishMedia';
 
 interface CartLine {
@@ -59,6 +68,13 @@ export function PosView({ initialTableId }: PosViewProps) {
   const [deliveryFeeInput, setDeliveryFeeInput] = useState('45000');
   const [deliveryCourierId, setDeliveryCourierId] = useState('');
   const [deliveryPaymentStatus, setDeliveryPaymentStatus] = useState<OrderPaymentStatus>('cod');
+  const [estimatedDeliveryTime, setEstimatedDeliveryTime] = useState('');
+  const [liveMusicEnabled, setLiveMusicEnabled] = useState(
+    Boolean(db.settings.liveMusicSettings?.enabled && db.settings.liveMusicSettings?.applyDefaultInDineIn)
+  );
+  const [liveMusicGuests, setLiveMusicGuests] = useState(2);
+  const [serviceOverrideInput, setServiceOverrideInput] = useState('');
+  const [noteEditLineKey, setNoteEditLineKey] = useState<string | null>(null);
 
   const displayMode: PosDisplayMode = db.settings.displayModes.pos;
 
@@ -201,6 +217,23 @@ export function PosView({ initialTableId }: PosViewProps) {
     );
   };
 
+  const appendCartLineNote = (lineKey: string, noteText: string) => {
+    setCart((prev) =>
+      prev.map((l) => {
+        if (l.lineKey !== lineKey) return l;
+        const parts = (l.note || '')
+          .split('،')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (parts.includes(noteText)) {
+          const next = parts.filter((p) => p !== noteText).join('، ');
+          return { ...l, note: next || undefined };
+        }
+        return { ...l, note: [...parts, noteText].join('، ') };
+      })
+    );
+  };
+
   const subtotal = cart.reduce((sum, l) => sum + l.unitPrice * l.quantity, 0);
 
   // Calculate festival discount & points multiplier
@@ -252,13 +285,32 @@ export function PosView({ initialTableId }: PosViewProps) {
     safeRedeemPoints * db.settings.pointValue
   );
   const net = Math.max(0, subtotal - totalDiscount - loyaltyAmount);
+  const effectiveServicePercent =
+    orderType === 'dine_in'
+      ? serviceOverrideInput.trim() !== ''
+        ? Math.max(0, Number(serviceOverrideInput) || 0)
+        : db.settings.serviceChargePercent
+      : 0;
   const serviceCharge =
-    orderType === 'dine_in' ? Math.round((net * db.settings.serviceChargePercent) / 100) : 0;
+    orderType === 'dine_in' ? Math.round((net * effectiveServicePercent) / 100) : 0;
+  const liveMusicUnitFee = db.settings.liveMusicSettings?.feePerPerson || 0;
+  const liveMusicFee =
+    orderType === 'dine_in' && liveMusicEnabled && db.settings.liveMusicSettings?.enabled
+      ? Math.max(0, liveMusicGuests) * liveMusicUnitFee
+      : 0;
   const deliveryFee =
     orderType === 'delivery' ? Math.max(0, Number(deliveryFeeInput) || 0) : 0;
   const tax = Math.round((net * db.settings.taxPercent) / 100);
-  const grandTotal = net + serviceCharge + tax + deliveryFee;
+  const grandTotal = net + serviceCharge + liveMusicFee + tax + deliveryFee;
   const cartItemCount = cart.reduce((s, l) => s + l.quantity, 0);
+  const selectedTableObj = useMemo(
+    () => (orderType === 'dine_in' ? db.tables.find((t) => t.id === selectedTableId) : undefined),
+    [db.tables, orderType, selectedTableId]
+  );
+  const selectedTableOvertime = useMemo(
+    () => calculateTableOvertimeFee(selectedTableObj?.occupiedAt, db.settings.tableOccupancySettings),
+    [selectedTableObj?.occupiedAt, db.settings.tableOccupancySettings]
+  );
 
   const estimatedPointsEarned =
     db.settings.spendPerPoint > 0 && grandTotal > 0
@@ -318,6 +370,13 @@ export function PosView({ initialTableId }: PosViewProps) {
       deliveryFee: orderType === 'delivery' ? deliveryFee : undefined,
       courierId: orderType === 'delivery' ? deliveryCourierId || undefined : undefined,
       paymentStatus: orderType === 'delivery' ? deliveryPaymentStatus : 'paid',
+      estimatedDeliveryTime: orderType === 'delivery' ? estimatedDeliveryTime.trim() || undefined : undefined,
+      liveMusicGuests: orderType === 'dine_in' && liveMusicEnabled ? liveMusicGuests : undefined,
+      liveMusicFee: orderType === 'dine_in' && liveMusicEnabled ? liveMusicFee : undefined,
+      serviceChargeOverridePercent:
+        orderType === 'dine_in' && serviceOverrideInput.trim() !== ''
+          ? effectiveServicePercent
+          : undefined,
       items: cart.map(({ lineKey: _k, ...rest }) => rest),
     });
 
@@ -331,6 +390,8 @@ export function PosView({ initialTableId }: PosViewProps) {
     setOrderNote('');
     setDeliveryAddress('');
     setDeliveryCourierId('');
+    setEstimatedDeliveryTime('');
+    setServiceOverrideInput('');
     setMobileCartOpen(false);
     if (shouldPrintPreview) {
       openPrintPreview(result.tickets);
@@ -358,18 +419,60 @@ export function PosView({ initialTableId }: PosViewProps) {
         </div>
 
         {orderType === 'dine_in' && (
-          <select
-            value={selectedTableId}
-            onChange={(e) => setSelectedTableId(e.target.value)}
-            className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
-          >
-            {db.tables.map((tbl) => (
-              <option key={tbl.id} value={tbl.id}>
-                {tbl.name} · {tbl.zone} ({formatNumber(tbl.capacity)} نفر)
-                {tbl.status === 'occupied' ? ' — اشغال' : tbl.status === 'reserved' ? ' — رزرو' : ''}
-              </option>
-            ))}
-          </select>
+          <div className="space-y-1.5">
+            <select
+              value={selectedTableId}
+              onChange={(e) => setSelectedTableId(e.target.value)}
+              className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            >
+              {db.tables.map((tbl) => (
+                <option key={tbl.id} value={tbl.id}>
+                  {tbl.name} · {tbl.zone} ({formatNumber(tbl.capacity)} نفر)
+                  {tbl.status === 'occupied' ? ' — اشغال' : tbl.status === 'reserved' ? ' — رزرو' : ''}
+                </option>
+              ))}
+            </select>
+            {selectedTableObj?.occupiedAt && (
+              <div className="flex items-center justify-between text-[11px] bg-amber-50 border border-amber-200/80 text-amber-900 rounded-lg px-2.5 py-1.5">
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <Clock className="w-3 h-3" />
+                  اشغال: {formatDurationMinutes(selectedTableOvertime.elapsedMinutes)}
+                </span>
+                {selectedTableOvertime.fee > 0 && (
+                  <span className="font-bold tabular-nums">
+                    مازاد: {formatToman(selectedTableOvertime.fee)}
+                  </span>
+                )}
+              </div>
+            )}
+            {db.settings.liveMusicSettings?.enabled && (
+              <div className="flex items-center justify-between gap-2 text-[11px] bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+                <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={liveMusicEnabled}
+                    onChange={(e) => setLiveMusicEnabled(e.target.checked)}
+                    className="accent-teal-700 w-3.5 h-3.5"
+                  />
+                  <Music className="w-3 h-3 text-teal-700" />
+                  {db.settings.liveMusicSettings.title}
+                </label>
+                {liveMusicEnabled && (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] text-slate-500">نفر:</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={liveMusicGuests}
+                      onChange={(e) => setLiveMusicGuests(Math.max(1, Number(e.target.value) || 1))}
+                      className="w-11 h-6 text-center bg-white border border-slate-200 rounded tabular-nums"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {orderType === 'delivery' && (
@@ -409,14 +512,23 @@ export function PosView({ initialTableId }: PosViewProps) {
                 className="h-8 px-2 bg-white border border-slate-200 rounded-md tabular-nums"
               />
             </div>
-            <select
-              value={deliveryPaymentStatus}
-              onChange={(e) => setDeliveryPaymentStatus(e.target.value as OrderPaymentStatus)}
-              className="w-full h-8 px-2 bg-white border border-slate-200 rounded-md"
-            >
-              <option value="cod">پرداخت در محل (تسویه با پیک)</option>
-              <option value="paid">پرداخت‌شده هنگام ثبت</option>
-            </select>
+            <div className="grid grid-cols-2 gap-1.5">
+              <select
+                value={deliveryPaymentStatus}
+                onChange={(e) => setDeliveryPaymentStatus(e.target.value as OrderPaymentStatus)}
+                className="h-8 px-2 bg-white border border-slate-200 rounded-md"
+              >
+                <option value="cod">پرداخت در محل (پیک)</option>
+                <option value="paid">پرداخت‌شده هنگام ثبت</option>
+              </select>
+              <input
+                type="time"
+                value={estimatedDeliveryTime}
+                onChange={(e) => setEstimatedDeliveryTime(e.target.value)}
+                title="ساعت تحویل تخمینی"
+                className="h-8 px-2 bg-white border border-slate-200 rounded-md tabular-nums"
+              />
+            </div>
           </div>
         )}
 
@@ -470,39 +582,72 @@ export function PosView({ initialTableId }: PosViewProps) {
           </div>
         ) : (
           cart.map((line) => (
-            <div key={line.lineKey} className="py-2.5 flex items-start justify-between gap-2">
-              <div className="min-w-0 flex-1">
-                <div className="text-xs font-bold text-slate-900">{line.name}</div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  مسیر چاپ: {stationName(line.stationId)}
-                  {line.selectedModifiers.length > 0
-                    ? ` · ${line.selectedModifiers.map((m) => m.optionName).join('، ')}`
-                    : ''}
+            <div key={line.lineKey} className="py-2.5 space-y-1.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-bold text-slate-900">{line.name}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    مسیر چاپ: {stationName(line.stationId)}
+                    {line.selectedModifiers.length > 0
+                      ? ` · ${line.selectedModifiers.map((m) => m.optionName).join('، ')}`
+                      : ''}
+                  </div>
+                  {line.note && (
+                    <div className="text-[11px] text-amber-800 mt-0.5 font-medium">شرح: {line.note}</div>
+                  )}
+                  <div className="flex items-center gap-2 mt-1">
+                    <span className="text-xs font-semibold text-teal-800 tabular-nums">
+                      {formatToman(line.unitPrice * line.quantity)}
+                    </span>
+                    <button
+                      onClick={() =>
+                        setNoteEditLineKey(noteEditLineKey === line.lineKey ? null : line.lineKey)
+                      }
+                      className="text-[10px] font-semibold text-slate-500 hover:text-teal-700 underline underline-offset-2 cursor-pointer"
+                    >
+                      {noteEditLineKey === line.lineKey ? 'بستن شرح' : 'شرح سریع غذا'}
+                    </button>
+                  </div>
                 </div>
-                {line.note && (
-                  <div className="text-[11px] text-amber-700 mt-0.5">یادداشت: {line.note}</div>
-                )}
-                <div className="text-xs font-semibold text-teal-800 tabular-nums mt-1">
-                  {formatToman(line.unitPrice * line.quantity)}
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    onClick={() => updateQty(line.lineKey, -1)}
+                    className="w-8 h-8 flex items-center justify-center rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                  >
+                    {line.quantity === 1 ? <Trash2 className="w-3.5 h-3.5 text-red-600" /> : <Minus className="w-3.5 h-3.5" />}
+                  </button>
+                  <span className="w-6 text-center text-xs font-bold tabular-nums">
+                    {formatNumber(line.quantity)}
+                  </span>
+                  <button
+                    onClick={() => updateQty(line.lineKey, 1)}
+                    className="w-8 h-8 flex items-center justify-center rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  onClick={() => updateQty(line.lineKey, -1)}
-                  className="w-8 h-8 flex items-center justify-center rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
-                >
-                  {line.quantity === 1 ? <Trash2 className="w-3.5 h-3.5 text-red-600" /> : <Minus className="w-3.5 h-3.5" />}
-                </button>
-                <span className="w-6 text-center text-xs font-bold tabular-nums">
-                  {formatNumber(line.quantity)}
-                </span>
-                <button
-                  onClick={() => updateQty(line.lineKey, 1)}
-                  className="w-8 h-8 flex items-center justify-center rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
-              </div>
+              {noteEditLineKey === line.lineKey && (
+                <div className="flex flex-wrap gap-1 pt-1">
+                  {db.presetFoodNotes.map((pn) => {
+                    const active = (line.note || '').includes(pn);
+                    return (
+                      <button
+                        key={pn}
+                        type="button"
+                        onClick={() => appendCartLineNote(line.lineKey, pn)}
+                        className={`px-2 py-1 text-[10px] font-semibold rounded border cursor-pointer ${
+                          active
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-teal-50'
+                        }`}
+                      >
+                        {pn}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           ))
         )}
@@ -592,10 +737,27 @@ export function PosView({ initialTableId }: PosViewProps) {
               <span className="tabular-nums">-{formatToman(manualDiscount + loyaltyAmount)}</span>
             </div>
           )}
-          {serviceCharge > 0 && (
-            <div className="flex justify-between text-slate-500">
-              <span>حق سرویس ({formatNumber(db.settings.serviceChargePercent)}٪)</span>
+          {orderType === 'dine_in' && (
+            <div className="flex items-center justify-between text-slate-500">
+              <div className="flex items-center gap-1.5">
+                <span>حق سرویس</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={30}
+                  value={serviceOverrideInput !== '' ? serviceOverrideInput : db.settings.serviceChargePercent}
+                  onChange={(e) => setServiceOverrideInput(e.target.value)}
+                  className="w-11 h-5 px-1 text-[10px] text-center bg-white border border-slate-200 rounded tabular-nums"
+                />
+                <span>٪</span>
+              </div>
               <span className="tabular-nums">{formatToman(serviceCharge)}</span>
+            </div>
+          )}
+          {liveMusicFee > 0 && (
+            <div className="flex justify-between text-teal-800">
+              <span>ورودی موسیقی زنده ({formatNumber(liveMusicGuests)} نفر)</span>
+              <span className="tabular-nums">{formatToman(liveMusicFee)}</span>
             </div>
           )}
           {deliveryFee > 0 && (
@@ -940,8 +1102,34 @@ export function PosView({ initialTableId }: PosViewProps) {
                   </div>
                 </div>
               ))}
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">توضیح برای آشپزخانه</label>
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-700">توضیح و شرح‌های تکراری برای آشپزخانه</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {db.presetFoodNotes.map((pn) => {
+                    const active = itemNote.includes(pn);
+                    return (
+                      <button
+                        key={pn}
+                        type="button"
+                        onClick={() => {
+                          const parts = itemNote
+                            .split('،')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          const next = active ? parts.filter((s) => s !== pn) : [...parts, pn];
+                          setItemNote(next.join('، '));
+                        }}
+                        className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border cursor-pointer ${
+                          active
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-teal-50'
+                        }`}
+                      >
+                        {pn}
+                      </button>
+                    );
+                  })}
+                </div>
                 <input
                   type="text"
                   value={itemNote}

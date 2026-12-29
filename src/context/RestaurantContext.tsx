@@ -3,11 +3,17 @@ import { createSeedDatabase, DEFAULT_ACCOUNTS } from '../data/seedData';
 import type {
   Account,
   AmendmentChange,
+  AuditDatabaseProfile,
   AuditLogEntry,
+  AuditSyncRule,
+  AuditTransferRecord,
+  AuthSession,
   BaleMessageLog,
   BaleMessageStatus,
   Branch,
   CampaignLog,
+  ChequeRecord,
+  ChequeStatus,
   CorporateClient,
   Courier,
   CourierDeliveryStatus,
@@ -33,6 +39,7 @@ import type {
   OrderType,
   PaymentMethod,
   PrintStation,
+  PrintTemplate,
   PrintTicket,
   ProductionBatch,
   PurchaseOrder,
@@ -40,9 +47,15 @@ import type {
   ReservationStatus,
   RestaurantDatabase,
   RestaurantSettings,
+  ReturnDocType,
+  ReturnDocument,
+  ReturnLineItem,
+  SqlSyncStatus,
   StockMovement,
   StockMovementType,
   StocktakeSession,
+  SyncOperationKind,
+  SyncQueueItem,
   SystemUser,
   TaxInvoice,
   TaxInvoiceStatus,
@@ -57,7 +70,14 @@ import type {
   WarehouseDocLine,
   WarehouseDocType,
   WarehouseDocument,
+  WorkbenchDocKind,
 } from '../types/restaurant';
+import {
+  appendDocsToAuditPayload,
+  loadAuditPayload,
+  removeAuditPayload,
+  removeDocsFromAuditPayload,
+} from '../utils/auditStorage';
 import {
   buildBaleInvoiceMessage,
   calculateOrderItemsCost,
@@ -67,9 +87,26 @@ import {
   resolveLoyaltyTier,
   todayIsoDate,
 } from '../utils/format';
+import {
+  authenticateWithPasswordSql,
+  authenticateWithPinSql,
+  ensureUsersHashed,
+  registerUserWithSql,
+  type SqlAuthResult,
+} from '../services/sqlEngine';
+import { generateSalt, hashSecret } from '../utils/authCrypto';
 
 const STORAGE_KEY = 'mizban_restaurant_db_v1';
+const SYNC_QUEUE_KEY = 'mizban_sql_sync_queue_v1';
 const CHANNEL_NAME = 'mizban_sync_channel';
+
+export interface ServerSyncStatusInfo {
+  serverId: string;
+  committedCount: number;
+  nextSequence: number;
+  lastCommitAt: string | null;
+  reachable: boolean;
+}
 
 export interface ToastMessage {
   id: string;
@@ -98,6 +135,10 @@ export interface PlaceOrderInput {
   deliveryFee?: number;
   courierId?: string;
   paymentStatus?: OrderPaymentStatus;
+  estimatedDeliveryTime?: string;
+  liveMusicGuests?: number;
+  liveMusicFee?: number;
+  serviceChargeOverridePercent?: number;
 }
 
 export interface PlaceOrderResult {
@@ -109,6 +150,9 @@ export interface PlaceOrderResult {
 interface RestaurantContextValue {
   db: RestaurantDatabase;
   activeUser: SystemUser;
+  authSession: AuthSession | null;
+  isAuthenticated: boolean;
+  authReady: boolean;
   toasts: ToastMessage[];
   dismissToast: (id: string) => void;
   notify: (text: string, tone?: ToastMessage['tone']) => void;
@@ -120,6 +164,16 @@ interface RestaurantContextValue {
   placeOrder: (input: PlaceOrderInput) => PlaceOrderResult;
   updateOrderStatus: (orderId: string, status: OrderStatus, note?: string) => void;
   settleTable: (tableId: string) => void;
+  settleTableWithCharges: (input: {
+    tableId: string;
+    paymentMethod: PaymentMethod;
+    overtimeMinutes: number;
+    overtimeFee: number;
+    liveMusicGuests: number;
+    liveMusicFee: number;
+    serviceChargePercent: number;
+    note?: string;
+  }) => void;
   markOrderPaid: (orderId: string, paymentMethod: PaymentMethod) => void;
   amendOrder: (input: {
     orderId: string;
@@ -177,13 +231,21 @@ interface RestaurantContextValue {
 
   // Accounting & Tax
   addAccount: (account: Omit<Account, 'isSystem'>) => void;
+  updateAccount: (originalCode: string, patch: Partial<Account>) => boolean;
+  deleteAccount: (code: string) => boolean;
   addJournalEntry: (entry: {
     date: string;
     description: string;
     source: JournalEntrySource;
     reference?: string;
+    branchId?: string;
     lines: JournalLine[];
   }) => boolean;
+  updateJournalEntry: (
+    entryId: string,
+    patch: { date: string; description: string; reference?: string; branchId?: string; lines: JournalLine[] }
+  ) => boolean;
+  deleteJournalEntry: (entryId: string) => void;
   updateTaxInvoiceStatus: (invoiceId: string, status: TaxInvoiceStatus) => void;
   addTaxPurchase: (purchase: Omit<TaxPurchase, 'id' | 'createdAt' | 'totalAmount'>) => void;
 
@@ -258,8 +320,31 @@ interface RestaurantContextValue {
   updateBaleMessageStatus: (messageId: string, status: BaleMessageStatus) => void;
 
   // RBAC Users, Void Approval & Audit Log
+  loginWithPassword: (username: string, password: string) => Promise<SqlAuthResult>;
+  loginWithPin: (userIdOrUsername: string, pin: string) => Promise<SqlAuthResult>;
+  registerUserAndLogin: (input: {
+    fullName: string;
+    username: string;
+    password: string;
+    pinCode: string;
+    role: SystemUser['role'];
+    permissions: SystemUser['permissions'];
+    adminUsername?: string;
+    adminPassword?: string;
+  }) => Promise<SqlAuthResult>;
+  logout: () => void;
   switchActiveUser: (userId: string) => void;
   upsertUser: (user: Omit<SystemUser, 'id'> & { id?: string }) => void;
+  saveUserWithPassword: (input: {
+    id?: string;
+    fullName: string;
+    username: string;
+    role: SystemUser['role'];
+    password?: string;
+    pinCode?: string;
+    active: boolean;
+    permissions: SystemUser['permissions'];
+  }) => Promise<{ ok: boolean; error?: string }>;
   deleteUser: (userId: string) => void;
   requestOrderVoid: (orderId: string, reason: string) => void;
   reviewVoidRequest: (requestId: string, approved: boolean, reviewNote?: string) => void;
@@ -276,7 +361,8 @@ interface RestaurantContextValue {
     courierId: string,
     deliveryFee?: number,
     deliveryAddress?: string,
-    paymentStatus?: OrderPaymentStatus
+    paymentStatus?: OrderPaymentStatus,
+    estimatedDeliveryTime?: string
   ) => void;
   updateOrderCourierStatus: (orderId: string, courierStatus: CourierDeliveryStatus) => void;
   settleCourier: (input: {
@@ -287,14 +373,187 @@ interface RestaurantContextValue {
     note?: string;
   }) => void;
 
+  // Multi-branch active filter
+  activeBranchId: string; // 'all' or branch id
+  setActiveBranchId: (branchId: string) => void;
+
+  // Treasury Cheques & Account Transfers
+  upsertCheque: (cheque: Omit<ChequeRecord, 'id' | 'createdAt'> & { id?: string }) => void;
+  updateChequeStatus: (chequeId: string, status: ChequeStatus) => void;
+  deleteCheque: (chequeId: string) => void;
+  transferBetweenTreasuryAccounts: (input: {
+    fromAccountCode: string;
+    toAccountCode: string;
+    amount: number;
+    date: string;
+    trackingCode?: string;
+    description: string;
+    branchId?: string;
+  }) => boolean;
+
+  // Document Workbench (Hide / Unhide / Edit)
+  setDocumentsHidden: (kind: WorkbenchDocKind, ids: string[], hidden: boolean, reason?: string) => void;
+  updateWarehouseDocMeta: (docId: string, patch: { date?: string; reason?: string; note?: string; supplierName?: string }) => void;
+  updateTreasuryVoucherMeta: (voucherId: string, patch: { date?: string; partyName?: string; description?: string; trackingCode?: string }) => void;
+
+  // Print Templates Designer
+  upsertPrintTemplate: (tpl: Omit<PrintTemplate, 'id' | 'updatedAt'> & { id?: string }) => PrintTemplate;
+  duplicatePrintTemplate: (tplId: string) => void;
+  setDefaultPrintTemplate: (tplId: string) => void;
+  deletePrintTemplate: (tplId: string) => void;
+
+  // Secondary Audit Databases & Systemic Auto-Sync Engine
+  createAuditDatabase: (input: { name: string; code: string; fiscalYear: string; branchId?: string; description?: string }) => AuditDatabaseProfile;
+  deleteAuditDatabase: (auditDbId: string) => void;
+  transferDocumentsToAuditDb: (input: {
+    targetDbId: string;
+    kind: WorkbenchDocKind;
+    ids: string[];
+    mode: 'copy' | 'move';
+    note?: string;
+  }) => boolean;
+  upsertAuditSyncRule: (rule: Omit<AuditSyncRule, 'id' | 'createdAt'> & { id?: string }) => AuditSyncRule;
+  toggleAuditSyncRule: (ruleId: string) => void;
+  deleteAuditSyncRule: (ruleId: string) => void;
+  runAuditSyncRules: (ruleId?: string, silent?: boolean) => number;
+  pullDocumentsFromAuditDb: (input: {
+    sourceDbId: string;
+    kind: WorkbenchDocKind;
+    ids?: string[];
+    mode: 'copy' | 'move';
+    unhideInPrimary?: boolean;
+    note?: string;
+  }) => number;
+
+  // Preset Food Notes (شرح‌های تکراری غذا)
+  addPresetFoodNote: (noteText: string) => void;
+  deletePresetFoodNote: (noteText: string) => void;
+
+  // Returns & Document / Tax Amendments
+  createSalesReturn: (input: {
+    orderId: string;
+    reason: string;
+    lines: { menuItemId: string; name: string; quantity: number; unitPrice: number }[];
+  }) => ReturnDocument | undefined;
+  createPurchaseReturn: (input: {
+    poId: string;
+    reason: string;
+    lines: { ingredientId: string; name: string; unit: string; quantity: number; unitCost: number }[];
+  }) => ReturnDocument | undefined;
+  createWarehouseAmendment: (input: {
+    originalDocId: string;
+    reason: string;
+    lines: WarehouseDocLine[];
+  }) => void;
+  createTaxAmendmentInvoice: (input: {
+    originalInvoiceId: string;
+    reason: string;
+    newSubtotal: number;
+    newDiscount: number;
+    newServiceCharge?: number;
+  }) => TaxInvoice | undefined;
+
+  // SQL Server Sync Queue, Offline Mode & Delete Lock
+  syncQueue: SyncQueueItem[];
+  isOnline: boolean;
+  simulatedOffline: boolean;
+  setSimulatedOffline: (offline: boolean) => void;
+  serverSyncStatus: ServerSyncStatusInfo | null;
+  flushSyncQueue: (silent?: boolean) => Promise<number>;
+  enqueueSqlOperation: (op: {
+    kind: SyncOperationKind;
+    docId: string;
+    docNumber: string;
+    amount: number;
+    summary: string;
+    branchId?: string;
+  }) => void;
+  isDocDeleteLocked: (docId: string) => boolean;
+  getDocSyncInfo: (docId: string) => SyncQueueItem | undefined;
+
   // Settings & Backup
   updateSettings: (patch: Partial<RestaurantSettings>) => void;
   exportBackupJson: () => string;
   importBackupJson: (jsonText: string) => boolean;
   resetDemoData: () => void;
+
+  // Automated Operations Test Bot (strictly isolated by tb_ prefix)
+  applyTestBotMutation: (updater: (prev: RestaurantDatabase) => RestaurantDatabase) => void;
+  cleanupTestBotRecords: (runId?: string) => number;
 }
 
 const RestaurantContext = createContext<RestaurantContextValue | null>(null);
+
+function mergeDatabaseNonDestructive(
+  parsed: Partial<RestaurantDatabase>,
+  seed: RestaurantDatabase
+): RestaurantDatabase {
+  const pickArray = <T,>(existing: unknown, fallback: T[]): T[] =>
+    Array.isArray(existing) ? (existing as T[]) : fallback;
+  const pickNonEmptyArray = <T,>(existing: unknown, fallback: T[]): T[] =>
+    Array.isArray(existing) && existing.length > 0 ? (existing as T[]) : fallback;
+
+  const users = pickNonEmptyArray(parsed.users, seed.users);
+  return {
+    ...seed,
+    ...parsed,
+    version: Math.max(seed.version, Number(parsed.version) || seed.version),
+    settings: {
+      ...seed.settings,
+      ...(parsed.settings || {}),
+      taxProfile: {
+        ...seed.settings.taxProfile!,
+        ...(parsed.settings?.taxProfile || {}),
+      },
+      baleAutoSend: parsed.settings?.baleAutoSend ?? seed.settings.baleAutoSend,
+      baleMessageTemplate: parsed.settings?.baleMessageTemplate ?? seed.settings.baleMessageTemplate,
+      displayModes: {
+        ...seed.settings.displayModes,
+        ...(parsed.settings?.displayModes || {}),
+      },
+      tableOccupancySettings: {
+        ...seed.settings.tableOccupancySettings!,
+        ...(parsed.settings?.tableOccupancySettings || {}),
+      },
+      liveMusicSettings: {
+        ...seed.settings.liveMusicSettings!,
+        ...(parsed.settings?.liveMusicSettings || {}),
+      },
+    },
+    presetFoodNotes: pickArray(parsed.presetFoodNotes, seed.presetFoodNotes),
+    returns: pickArray(parsed.returns, seed.returns),
+    units: pickNonEmptyArray(parsed.units, seed.units),
+    festivals: pickArray(parsed.festivals, seed.festivals),
+    treasuryVouchers: pickArray(parsed.treasuryVouchers, seed.treasuryVouchers),
+    baleMessages: pickArray(parsed.baleMessages, seed.baleMessages),
+    users,
+    activeUserId:
+      typeof parsed.activeUserId === 'string' && users.some((u) => u.id === parsed.activeUserId)
+        ? parsed.activeUserId
+        : users[0]?.id ?? seed.activeUserId,
+    voidRequests: pickArray(parsed.voidRequests, seed.voidRequests),
+    auditLogs: pickArray(parsed.auditLogs, seed.auditLogs),
+    accounts: pickNonEmptyArray(parsed.accounts, DEFAULT_ACCOUNTS),
+    journalEntries: pickArray(parsed.journalEntries, seed.journalEntries),
+    taxInvoices: pickArray(parsed.taxInvoices, seed.taxInvoices),
+    taxPurchases: pickArray(parsed.taxPurchases, seed.taxPurchases),
+    waiters: pickNonEmptyArray(parsed.waiters, seed.waiters),
+    branches: pickNonEmptyArray(parsed.branches, seed.branches),
+    warehouses: pickNonEmptyArray(parsed.warehouses, seed.warehouses),
+    corporateClients: pickArray(parsed.corporateClients, seed.corporateClients),
+    mealPlans: pickArray(parsed.mealPlans, seed.mealPlans),
+    warehouseDocs: pickArray(parsed.warehouseDocs, seed.warehouseDocs),
+    stocktakes: pickArray(parsed.stocktakes, seed.stocktakes),
+    purchaseOrders: pickArray(parsed.purchaseOrders, seed.purchaseOrders),
+    couriers: pickNonEmptyArray(parsed.couriers, seed.couriers),
+    courierSettlements: pickArray(parsed.courierSettlements, seed.courierSettlements),
+    cheques: pickArray(parsed.cheques, seed.cheques),
+    printTemplates: pickNonEmptyArray(parsed.printTemplates, seed.printTemplates),
+    auditDatabases: pickNonEmptyArray(parsed.auditDatabases, seed.auditDatabases),
+    auditTransfers: pickArray(parsed.auditTransfers, seed.auditTransfers),
+    auditSyncRules: pickArray(parsed.auditSyncRules, seed.auditSyncRules),
+  } as RestaurantDatabase;
+}
 
 function loadInitialDb(): RestaurantDatabase {
   const seed = createSeedDatabase();
@@ -305,50 +564,7 @@ function loadInitialDb(): RestaurantDatabase {
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.menuItems)) {
       return seed;
     }
-    return {
-      ...seed,
-      ...parsed,
-      settings: {
-        ...seed.settings,
-        ...(parsed.settings || {}),
-        taxProfile: {
-          ...seed.settings.taxProfile!,
-          ...(parsed.settings?.taxProfile || {}),
-        },
-        baleAutoSend: parsed.settings?.baleAutoSend ?? seed.settings.baleAutoSend,
-        baleMessageTemplate: parsed.settings?.baleMessageTemplate ?? seed.settings.baleMessageTemplate,
-        displayModes: {
-          ...seed.settings.displayModes,
-          ...(parsed.settings?.displayModes || {}),
-        },
-      },
-      units: Array.isArray(parsed.units) && parsed.units.length > 0 ? parsed.units : seed.units,
-      festivals: Array.isArray(parsed.festivals) ? parsed.festivals : seed.festivals,
-      treasuryVouchers: Array.isArray(parsed.treasuryVouchers) ? parsed.treasuryVouchers : seed.treasuryVouchers,
-      baleMessages: Array.isArray(parsed.baleMessages) ? parsed.baleMessages : seed.baleMessages,
-      users: Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : seed.users,
-      activeUserId:
-        typeof parsed.activeUserId === 'string' &&
-        (Array.isArray(parsed.users) ? parsed.users : seed.users).some((u) => u.id === parsed.activeUserId)
-          ? parsed.activeUserId
-          : seed.activeUserId,
-      voidRequests: Array.isArray(parsed.voidRequests) ? parsed.voidRequests : seed.voidRequests,
-      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : seed.auditLogs,
-      accounts: Array.isArray(parsed.accounts) && parsed.accounts.length > 0 ? parsed.accounts : DEFAULT_ACCOUNTS,
-      journalEntries: Array.isArray(parsed.journalEntries) ? parsed.journalEntries : seed.journalEntries,
-      taxInvoices: Array.isArray(parsed.taxInvoices) ? parsed.taxInvoices : seed.taxInvoices,
-      taxPurchases: Array.isArray(parsed.taxPurchases) ? parsed.taxPurchases : seed.taxPurchases,
-      waiters: Array.isArray(parsed.waiters) && parsed.waiters.length > 0 ? parsed.waiters : seed.waiters,
-      branches: Array.isArray(parsed.branches) && parsed.branches.length > 0 ? parsed.branches : seed.branches,
-      warehouses: Array.isArray(parsed.warehouses) && parsed.warehouses.length > 0 ? parsed.warehouses : seed.warehouses,
-      corporateClients: Array.isArray(parsed.corporateClients) ? parsed.corporateClients : seed.corporateClients,
-      mealPlans: Array.isArray(parsed.mealPlans) ? parsed.mealPlans : seed.mealPlans,
-      warehouseDocs: Array.isArray(parsed.warehouseDocs) ? parsed.warehouseDocs : seed.warehouseDocs,
-      stocktakes: Array.isArray(parsed.stocktakes) ? parsed.stocktakes : seed.stocktakes,
-      purchaseOrders: Array.isArray(parsed.purchaseOrders) ? parsed.purchaseOrders : seed.purchaseOrders,
-      couriers: Array.isArray(parsed.couriers) && parsed.couriers.length > 0 ? parsed.couriers : seed.couriers,
-      courierSettlements: Array.isArray(parsed.courierSettlements) ? parsed.courierSettlements : seed.courierSettlements,
-    } as RestaurantDatabase;
+    return mergeDatabaseNonDestructive(parsed, seed);
   } catch {
     return seed;
   }
@@ -356,10 +572,74 @@ function loadInitialDb(): RestaurantDatabase {
 
 export function RestaurantProvider({ children }: { children: React.ReactNode }) {
   const [db, setDb] = useState<RestaurantDatabase>(() => loadInitialDb());
+  const [activeBranchId, setActiveBranchId] = useState<string>('all');
+  // Auth session token stays strictly in React memory (never written to localStorage)
+  const [authSession, setAuthSession] = useState<AuthSession | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [activePrintTickets, setActivePrintTickets] = useState<PrintTicket[] | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
   const isRemoteUpdateRef = useRef(false);
+
+  // Offline SQL Server Sync Outbox Queue (persisted across reloads)
+  const [syncQueue, setSyncQueue] = useState<SyncQueueItem[]>(() => {
+    try {
+      const raw = localStorage.getItem(SYNC_QUEUE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [simulatedOffline, setSimulatedOffline] = useState<boolean>(false);
+  const [serverSyncStatus, setServerSyncStatus] = useState<ServerSyncStatusInfo | null>(null);
+  const isFlushingRef = useRef(false);
+  const syncQueueRef = useRef<SyncQueueItem[]>(syncQueue);
+  syncQueueRef.current = syncQueue;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(syncQueue));
+    } catch {
+      // ignore storage quota
+    }
+  }, [syncQueue]);
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  // Migrate any legacy plaintext PIN/password seeds to per-user salted SHA-256 hashes
+  useEffect(() => {
+    let cancelled = false;
+    ensureUsersHashed(db.users)
+      .then(({ users, changed }) => {
+        if (cancelled) return;
+        if (changed) {
+          setDb((prev) => ({ ...prev, users }));
+        }
+        setAuthReady(true);
+      })
+      .catch(() => {
+        if (!cancelled) setAuthReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Only run migration on initial mount or user count change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [db.users.length]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -372,6 +652,206 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
   }, []);
+
+  const applySqlDocNumberToDb = useCallback((docId: string, sqlDocNumber: string, kind: SyncOperationKind) => {
+    setDb((prev) => {
+      const stamp = <T extends { id: string; sqlDocNumber?: string; syncStatus?: SqlSyncStatus }>(arr: T[]) =>
+        arr.map((row) =>
+          row.id === docId ? { ...row, sqlDocNumber, syncStatus: 'committed' as SqlSyncStatus } : row
+        );
+      if (kind === 'order' || kind === 'table_settlement' || kind === 'courier_settlement') {
+        return { ...prev, orders: stamp(prev.orders) };
+      }
+      if (kind === 'journal_entry') {
+        return { ...prev, journalEntries: stamp(prev.journalEntries) };
+      }
+      if (kind === 'warehouse_doc' || kind === 'voucher_amendment') {
+        return { ...prev, warehouseDocs: stamp(prev.warehouseDocs) };
+      }
+      if (kind === 'purchase_order') {
+        return { ...prev, purchaseOrders: stamp(prev.purchaseOrders) };
+      }
+      if (kind === 'treasury_voucher') {
+        return { ...prev, treasuryVouchers: stamp(prev.treasuryVouchers) };
+      }
+      if (kind === 'tax_invoice' || kind === 'tax_amendment') {
+        return { ...prev, taxInvoices: stamp(prev.taxInvoices) };
+      }
+      if (kind === 'sales_return' || kind === 'purchase_return') {
+        return { ...prev, returns: stamp(prev.returns) };
+      }
+      return prev;
+    });
+  }, []);
+
+  const flushSyncQueue = useCallback(
+    async (silent = false): Promise<number> => {
+      if (isFlushingRef.current) return 0;
+      if (simulatedOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        if (!silent) {
+          notify('ارتباط با شبکه قطع است؛ عملیات‌ها در صف آفلاین محفوظ می‌مانند.', 'warning');
+        }
+        return 0;
+      }
+
+      const pending = syncQueueRef.current.filter(
+        (q) => q.status === 'queued_offline' || q.status === 'failed'
+      );
+      if (pending.length === 0) {
+        try {
+          const stRes = await fetch('/api/sync/status');
+          if (stRes.ok) {
+            const st = await stRes.json();
+            setServerSyncStatus({
+              serverId: st.serverId,
+              committedCount: st.committedCount,
+              nextSequence: st.nextSequence,
+              lastCommitAt: st.lastCommitAt,
+              reachable: true,
+            });
+          }
+        } catch {
+          setServerSyncStatus((prev) => (prev ? { ...prev, reachable: false } : null));
+        }
+        return 0;
+      }
+
+      isFlushingRef.current = true;
+      let committedCount = 0;
+
+      try {
+        for (const item of pending) {
+          const nowIso = new Date().toISOString();
+          setSyncQueue((prev) =>
+            prev.map((q) =>
+              q.clientOpId === item.clientOpId
+                ? { ...q, status: 'sending', attempts: q.attempts + 1, lastAttemptAt: nowIso, errorMessage: undefined }
+                : q
+            )
+          );
+
+          try {
+            const resp = await fetch('/api/sync/commit', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                clientOpId: item.clientOpId,
+                kind: item.kind,
+                docId: item.docId,
+                docNumber: item.docNumber,
+                amount: item.amount,
+                summary: item.summary,
+                branchId: item.branchId,
+                createdAt: item.createdAt,
+              }),
+            });
+            if (!resp.ok) {
+              throw new Error(`HTTP ${resp.status}`);
+            }
+            const data = await resp.json();
+            const sqlDocNumber: string = data?.entry?.sqlDocNumber;
+            const committedAt: string = data?.entry?.committedAt || new Date().toISOString();
+            if (!sqlDocNumber) throw new Error('شماره سند از سرور دریافت نشد.');
+
+            setSyncQueue((prev) =>
+              prev.map((q) =>
+                q.clientOpId === item.clientOpId
+                  ? { ...q, status: 'committed', sqlDocNumber, committedAt, errorMessage: undefined }
+                  : q
+              )
+            );
+            applySqlDocNumberToDb(item.docId, sqlDocNumber, item.kind);
+            committedCount += 1;
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'خطای ارتباط با سرور SQL';
+            setSyncQueue((prev) =>
+              prev.map((q) =>
+                q.clientOpId === item.clientOpId
+                  ? { ...q, status: 'failed', errorMessage: message }
+                  : q
+              )
+            );
+          }
+        }
+
+        const stRes = await fetch('/api/sync/status').catch(() => null);
+        if (stRes?.ok) {
+          const st = await stRes.json();
+          setServerSyncStatus({
+            serverId: st.serverId,
+            committedCount: st.committedCount,
+            nextSequence: st.nextSequence,
+            lastCommitAt: st.lastCommitAt,
+            reachable: true,
+          });
+        }
+
+        if (committedCount > 0 && !silent) {
+          notify(`${committedCount} عملیات در سرور SQL ثبت نهایی شد و شماره سند دائم دریافت گردید.`);
+        }
+      } finally {
+        isFlushingRef.current = false;
+      }
+      return committedCount;
+    },
+    [applySqlDocNumberToDb, notify, simulatedOffline]
+  );
+
+  const enqueueSqlOperation = useCallback(
+    (op: {
+      kind: SyncOperationKind;
+      docId: string;
+      docNumber: string;
+      amount: number;
+      summary: string;
+      branchId?: string;
+    }) => {
+      const item: SyncQueueItem = {
+        clientOpId: makeId('op'),
+        kind: op.kind,
+        docId: op.docId,
+        docNumber: op.docNumber,
+        amount: Math.round(op.amount || 0),
+        summary: op.summary,
+        branchId: op.branchId,
+        status: 'queued_offline',
+        attempts: 0,
+        createdAt: new Date().toISOString(),
+      };
+      setSyncQueue((prev) => [item, ...prev].slice(0, 500));
+      // Trigger auto-send shortly after state updates when online
+      if (!simulatedOffline && (typeof navigator === 'undefined' || navigator.onLine)) {
+        window.setTimeout(() => {
+          void flushSyncQueue(true);
+        }, 250);
+      }
+    },
+    [flushSyncQueue, simulatedOffline]
+  );
+
+  // Auto-replay queued offline operations whenever connection is restored
+  useEffect(() => {
+    if (!isOnline || simulatedOffline) return;
+    void flushSyncQueue(true);
+    const interval = window.setInterval(() => {
+      void flushSyncQueue(true);
+    }, 15000);
+    return () => window.clearInterval(interval);
+  }, [isOnline, simulatedOffline, flushSyncQueue]);
+
+  const isDocDeleteLocked = useCallback(
+    (docId: string): boolean => {
+      return syncQueue.some((q) => q.docId === docId && q.status !== 'committed');
+    },
+    [syncQueue]
+  );
+
+  const getDocSyncInfo = useCallback(
+    (docId: string): SyncQueueItem | undefined => {
+      return syncQueue.find((q) => q.docId === docId);
+    },
+    [syncQueue]
+  );
 
   // Cross-tab BroadcastChannel sync
   useEffect(() => {
@@ -461,14 +941,30 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
         );
 
         const netBeforeCharges = Math.max(0, subtotal - discount - loyaltyRedeemedAmount);
+        const effectiveServicePercent =
+          input.type === 'dine_in'
+            ? input.serviceChargeOverridePercent !== undefined
+              ? Math.max(0, input.serviceChargeOverridePercent)
+              : prev.settings.serviceChargePercent
+            : 0;
         const serviceCharge =
           input.type === 'dine_in'
-            ? Math.round((netBeforeCharges * prev.settings.serviceChargePercent) / 100)
+            ? Math.round((netBeforeCharges * effectiveServicePercent) / 100)
+            : 0;
+        const liveMusicGuests =
+          input.type === 'dine_in' ? Math.max(0, Math.floor(input.liveMusicGuests || 0)) : 0;
+        const liveMusicFee =
+          input.type === 'dine_in'
+            ? input.liveMusicFee !== undefined
+              ? Math.max(0, Math.round(input.liveMusicFee))
+              : liveMusicGuests > 0 && prev.settings.liveMusicSettings?.enabled
+                ? liveMusicGuests * prev.settings.liveMusicSettings.feePerPerson
+                : 0
             : 0;
         const deliveryFee =
           input.type === 'delivery' ? Math.max(0, Number(input.deliveryFee) || 0) : 0;
         const tax = Math.round((netBeforeCharges * prev.settings.taxPercent) / 100);
-        const total = netBeforeCharges + serviceCharge + tax + deliveryFee;
+        const total = netBeforeCharges + serviceCharge + liveMusicFee + tax + deliveryFee;
         const totalCost = calculateOrderItemsCost(enrichedItems);
 
         const multiplier = Math.max(1, input.bonusPointsMultiplier || 1);
@@ -562,6 +1058,16 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           courierName: assignedCourier?.name,
           courierStatus:
             input.type === 'delivery' ? (assignedCourier ? 'assigned' : 'unassigned') : undefined,
+          estimatedDeliveryTime:
+            input.type === 'delivery' ? input.estimatedDeliveryTime?.trim() || undefined : undefined,
+          tableSeatedAt: input.type === 'dine_in' && table ? table.occupiedAt || createdAt : undefined,
+          liveMusicGuests: liveMusicGuests || undefined,
+          liveMusicFee: liveMusicFee || undefined,
+          serviceChargeOverridePercent:
+            input.type === 'dine_in' && input.serviceChargeOverridePercent !== undefined
+              ? effectiveServicePercent
+              : undefined,
+          syncStatus: 'queued_offline',
           paymentStatus: resolvedPaymentStatus,
           courierSettled: false,
           revisionNumber: 1,
@@ -690,10 +1196,17 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           });
         }
 
-        // Mark table as occupied for dine-in
+        // Mark table as occupied for dine-in and preserve/start occupancy timer
         const tables = table
           ? prev.tables.map((t) =>
-              t.id === table.id ? { ...t, status: 'occupied' as const, currentOrderId: orderId } : t
+              t.id === table.id
+                ? {
+                    ...t,
+                    status: 'occupied' as const,
+                    currentOrderId: orderId,
+                    occupiedAt: t.occupiedAt || createdAt,
+                  }
+                : t
             )
           : prev.tables;
 
@@ -741,6 +1254,14 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
             accountName: accMap.get('402') || 'درآمد حق سرویس سالن',
             debit: 0,
             credit: serviceCharge,
+          });
+        }
+        if (liveMusicFee > 0) {
+          saleLines.push({
+            accountCode: '405',
+            accountName: accMap.get('405') || 'درآمد ورودی موسیقی زنده',
+            debit: 0,
+            credit: liveMusicFee,
           });
         }
         if (deliveryFee > 0) {
@@ -897,6 +1418,15 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
         };
       });
 
+      enqueueSqlOperation({
+        kind: 'order',
+        docId: createdResult.order.id,
+        docNumber: `#${createdResult.order.orderNumber}`,
+        amount: createdResult.order.total,
+        summary: `سفارش #${createdResult.order.orderNumber} (${createdResult.order.customerName})`,
+        branchId: createdResult.order.branchId,
+      });
+
       const stationCount = createdResult.tickets.filter((t) => !t.isCustomerReceipt).length;
       const baleNote = createdResult.baleMessage
         ? ` فاکتور بله برای ${createdResult.baleMessage.phone} آماده ارسال شد.`
@@ -906,7 +1436,7 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       );
       return createdResult;
     },
-    [notify]
+    [enqueueSqlOperation, notify]
   );
 
   const updateOrderStatus = useCallback(
@@ -957,21 +1487,257 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       setDb((prev) => {
         const table = prev.tables.find((t) => t.id === tableId);
         if (!table) return prev;
+        const settledAt = new Date().toISOString();
         return {
           ...prev,
           tables: prev.tables.map((t) =>
             t.id === tableId
-              ? { ...t, status: 'available' as const, currentOrderId: undefined, currentReservationId: undefined }
+              ? {
+                  ...t,
+                  status: 'available' as const,
+                  currentOrderId: undefined,
+                  currentReservationId: undefined,
+                  occupiedAt: undefined,
+                }
               : t
           ),
           orders: table.currentOrderId
-            ? prev.orders.map((o) => (o.id === table.currentOrderId ? { ...o, status: 'completed' as const } : o))
+            ? prev.orders.map((o) =>
+                o.id === table.currentOrderId
+                  ? { ...o, status: 'completed' as const, paymentStatus: 'paid' as const, settledAt }
+                  : o
+              )
             : prev.orders,
         };
       });
       notify('میز تسویه و آزاد شد.');
     },
     [notify]
+  );
+
+  const settleTableWithCharges = useCallback(
+    (input: {
+      tableId: string;
+      paymentMethod: PaymentMethod;
+      overtimeMinutes: number;
+      overtimeFee: number;
+      liveMusicGuests: number;
+      liveMusicFee: number;
+      serviceChargePercent: number;
+      note?: string;
+    }) => {
+      let settledOrderRef: { id: string; orderNumber: string; total: number; branchId?: string } | null = null;
+      setDb((prev) => {
+        const table = prev.tables.find((t) => t.id === input.tableId);
+        if (!table) return prev;
+        const order = table.currentOrderId
+          ? prev.orders.find((o) => o.id === table.currentOrderId)
+          : undefined;
+        const settledAt = new Date().toISOString();
+        const actor = prev.users.find((u) => u.id === prev.activeUserId);
+        const actorName = actor?.fullName || prev.settings.operatorName;
+
+        let nextJournalEntries = prev.journalEntries;
+        let nextOrders = prev.orders;
+        let nextTickets = prev.tickets;
+
+        if (order) {
+          const netFood = Math.max(0, order.subtotal - order.discount - order.loyaltyRedeemedAmount);
+          const nextServiceCharge = Math.round((netFood * Math.max(0, input.serviceChargePercent)) / 100);
+          const serviceDiff = nextServiceCharge - order.serviceCharge;
+          const prevOvertime = order.overtimeFee || 0;
+          const overtimeDiff = Math.max(0, Math.round(input.overtimeFee)) - prevOvertime;
+          const prevLiveMusic = order.liveMusicFee || 0;
+          const liveMusicDiff = Math.max(0, Math.round(input.liveMusicFee)) - prevLiveMusic;
+          const extraTotal = serviceDiff + overtimeDiff + liveMusicDiff;
+          const nextTotal = Math.max(0, order.total + extraTotal);
+
+          settledOrderRef = { id: order.id, orderNumber: order.orderNumber, total: nextTotal, branchId: order.branchId };
+
+          nextOrders = prev.orders.map((o) =>
+            o.id === order.id
+              ? {
+                  ...o,
+                  status: 'completed' as const,
+                  paymentStatus: 'paid' as const,
+                  paymentMethod: input.paymentMethod,
+                  serviceCharge: nextServiceCharge,
+                  serviceChargeOverridePercent: input.serviceChargePercent,
+                  overtimeMinutes: input.overtimeMinutes,
+                  overtimeFee: Math.max(0, Math.round(input.overtimeFee)),
+                  liveMusicGuests: Math.max(0, Math.floor(input.liveMusicGuests)),
+                  liveMusicFee: Math.max(0, Math.round(input.liveMusicFee)),
+                  total: nextTotal,
+                  settledAt,
+                  syncStatus: 'queued_offline' as SqlSyncStatus,
+                  statusHistory: [
+                    ...(o.statusHistory || []),
+                    {
+                      status: 'completed' as const,
+                      at: settledAt,
+                      by: actorName,
+                      note: input.note || `تسویه کامل ${table.name} (${nextTotal.toLocaleString('fa-IR')} تومان)`,
+                    },
+                  ],
+                }
+              : o
+          );
+
+          // Emit balanced JE for any added overtime / live music / service diff
+          if (extraTotal !== 0) {
+            const accMap = new Map(prev.accounts.map((a) => [a.code, a.name]));
+            const cashCode = input.paymentMethod === 'cash' ? '101' : '102';
+            const nextSeq =
+              prev.journalEntries.reduce((max, e) => {
+                const n = parseInt(e.entryNumber, 10);
+                return Number.isFinite(n) && n > max ? n : max;
+              }, 0) + 1;
+            const lines: JournalLine[] = [];
+            if (extraTotal > 0) {
+              lines.push({
+                accountCode: cashCode,
+                accountName: accMap.get(cashCode) || 'بانک و کارتخوان پوز',
+                debit: extraTotal,
+                credit: 0,
+              });
+            } else {
+              lines.push({
+                accountCode: cashCode,
+                accountName: accMap.get(cashCode) || 'بانک و کارتخوان پوز',
+                debit: 0,
+                credit: Math.abs(extraTotal),
+              });
+            }
+            if (overtimeDiff !== 0) {
+              lines.push({
+                accountCode: '404',
+                accountName: accMap.get('404') || 'درآمد مازاد اشغال میز',
+                debit: overtimeDiff < 0 ? Math.abs(overtimeDiff) : 0,
+                credit: overtimeDiff > 0 ? overtimeDiff : 0,
+              });
+            }
+            if (liveMusicDiff !== 0) {
+              lines.push({
+                accountCode: '405',
+                accountName: accMap.get('405') || 'درآمد ورودی موسیقی زنده',
+                debit: liveMusicDiff < 0 ? Math.abs(liveMusicDiff) : 0,
+                credit: liveMusicDiff > 0 ? liveMusicDiff : 0,
+              });
+            }
+            if (serviceDiff !== 0) {
+              lines.push({
+                accountCode: '402',
+                accountName: accMap.get('402') || 'درآمد حق سرویس سالن',
+                debit: serviceDiff < 0 ? Math.abs(serviceDiff) : 0,
+                credit: serviceDiff > 0 ? serviceDiff : 0,
+              });
+            }
+            nextJournalEntries = [
+              {
+                id: makeId('je'),
+                entryNumber: String(nextSeq),
+                date: todayIsoDate(),
+                createdAt: settledAt,
+                description: `تسویه ${table.name} — سفارش #${order.orderNumber} (مازاد/موسیقی/سرویس)`,
+                source: overtimeDiff > 0 ? 'table_overtime' : liveMusicDiff > 0 ? 'live_music' : 'sale',
+                reference: order.orderNumber,
+                createdBy: actorName,
+                syncStatus: 'queued_offline',
+                lines,
+              },
+              ...prev.journalEntries,
+            ];
+          }
+
+          // Customer final receipt ticket
+          const cashierStation = prev.stations.find((s) => s.role === 'cashier' && s.active) || prev.stations[0];
+          if (cashierStation) {
+            const items = order.items.map((it) => ({
+              name: it.name,
+              quantity: it.quantity,
+              modifiers: it.selectedModifiers.map((m) => m.optionName),
+              note: it.note,
+              unitPrice: it.unitPrice,
+            }));
+            if (input.overtimeFee > 0) {
+              items.push({
+                name: `هزینه مازاد اشغال میز (${input.overtimeMinutes} دقیقه)`,
+                quantity: 1,
+                modifiers: [],
+                note: undefined,
+                unitPrice: Math.round(input.overtimeFee),
+              });
+            }
+            if (input.liveMusicFee > 0) {
+              items.push({
+                name: `${prev.settings.liveMusicSettings?.title || 'ورودی موسیقی زنده'} (${input.liveMusicGuests} نفر)`,
+                quantity: Math.max(1, input.liveMusicGuests),
+                modifiers: [],
+                note: undefined,
+                unitPrice: input.liveMusicGuests > 0 ? Math.round(input.liveMusicFee / input.liveMusicGuests) : Math.round(input.liveMusicFee),
+              });
+            }
+            const receipt: PrintTicket = {
+              id: makeId('tkt'),
+              ticketCode: `S-${order.orderNumber}`,
+              orderId: order.id,
+              orderNumber: order.orderNumber,
+              orderType: 'dine_in',
+              orderSource: order.source,
+              tableName: table.name,
+              customerName: order.customerName,
+              stationId: cashierStation.id,
+              stationName: cashierStation.name,
+              isCustomerReceipt: true,
+              createdAt: settledAt,
+              status: 'printed',
+              printCount: 1,
+              items,
+              subtotal: order.subtotal,
+              discount: order.discount + order.loyaltyRedeemedAmount,
+              serviceCharge: nextServiceCharge,
+              tax: order.tax,
+              total: nextTotal,
+              paymentMethod: input.paymentMethod,
+              note: input.note || `رسید تسویه نهایی ${table.name}`,
+            };
+            nextTickets = [receipt, ...prev.tickets];
+          }
+        }
+
+        return {
+          ...prev,
+          tables: prev.tables.map((t) =>
+            t.id === input.tableId
+              ? {
+                  ...t,
+                  status: 'available' as const,
+                  currentOrderId: undefined,
+                  currentReservationId: undefined,
+                  occupiedAt: undefined,
+                }
+              : t
+          ),
+          orders: nextOrders,
+          journalEntries: nextJournalEntries,
+          tickets: nextTickets,
+        };
+      });
+
+      if (settledOrderRef) {
+        const ref = settledOrderRef as { id: string; orderNumber: string; total: number; branchId?: string };
+        enqueueSqlOperation({
+          kind: 'table_settlement',
+          docId: ref.id,
+          docNumber: `#${ref.orderNumber}`,
+          amount: ref.total,
+          summary: `تسویه میز — سفارش #${ref.orderNumber}`,
+          branchId: ref.branchId,
+        });
+      }
+      notify('تسویه میز با محاسبه حق سرویس، موسیقی زنده و هزینه مازاد اشغال انجام شد.');
+    },
+    [enqueueSqlOperation, notify]
   );
 
   const updateTicketStatus = useCallback((ticketId: string, status: TicketStatus) => {
@@ -1467,11 +2233,16 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           if (t.id !== res.tableId) return t;
           if (status === 'cancelled' || status === 'no_show') {
             return t.currentReservationId === reservationId
-              ? { ...t, status: 'available' as const, currentReservationId: undefined }
+              ? { ...t, status: 'available' as const, currentReservationId: undefined, occupiedAt: undefined }
               : t;
           }
           if (status === 'seated') {
-            return { ...t, status: 'occupied' as const, currentReservationId: reservationId };
+            return {
+              ...t,
+              status: 'occupied' as const,
+              currentReservationId: reservationId,
+              occupiedAt: t.occupiedAt || new Date().toISOString(),
+            };
           }
           if (status === 'confirmed' || status === 'pending') {
             return t.status === 'available'
@@ -1516,13 +2287,18 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
   const importBackupJson = useCallback(
     (jsonText: string): boolean => {
       try {
-        const parsed = JSON.parse(jsonText) as RestaurantDatabase;
-        if (!parsed || !Array.isArray(parsed.menuItems) || !Array.isArray(parsed.ingredients)) {
+        const raw = JSON.parse(jsonText) as Record<string, unknown>;
+        const candidate =
+          raw && raw.backupFormat === 'mizban_verified_backup_v1' && raw.data && typeof raw.data === 'object'
+            ? (raw.data as Partial<RestaurantDatabase>)
+            : (raw as Partial<RestaurantDatabase>);
+        if (!candidate || !Array.isArray(candidate.menuItems) || !Array.isArray(candidate.ingredients)) {
           notify('ساختار فایل پشتیبان معتبر نیست.', 'error');
           return false;
         }
-        setDb(parsed);
-        notify('پشتیبان اطلاعات با موفقیت بازیابی شد.');
+        const merged = mergeDatabaseNonDestructive(candidate, createSeedDatabase());
+        setDb(merged);
+        notify('پشتیبان اطلاعات بدون حذف فیلدهای جدید با موفقیت بازیابی شد.');
         return true;
       } catch {
         notify('خواندن فایل JSON ناموفق بود.', 'error');
@@ -1538,6 +2314,46 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
     notify('داده‌های نمونه اولیه بازنشانی شد.', 'info');
   }, [notify]);
 
+  const applyTestBotMutation = useCallback(
+    (updater: (prev: RestaurantDatabase) => RestaurantDatabase) => {
+      setDb((prev) => updater(prev));
+    },
+    []
+  );
+
+  const cleanupTestBotRecords = useCallback((runId?: string): number => {
+    const prefix = runId && /^tb_[a-z0-9]+$/i.test(runId) ? `${runId}_` : 'tb_';
+    let removed = 0;
+
+    setDb((prev) => {
+      const keep = <T extends { id: string }>(arr: T[]): T[] => {
+        const next = arr.filter((item) => !item.id.startsWith(prefix));
+        removed += arr.length - next.length;
+        return next;
+      };
+      return {
+        ...prev,
+        orders: keep(prev.orders),
+        journalEntries: keep(prev.journalEntries),
+        warehouseDocs: keep(prev.warehouseDocs),
+        purchaseOrders: keep(prev.purchaseOrders),
+        treasuryVouchers: keep(prev.treasuryVouchers),
+        taxInvoices: keep(prev.taxInvoices),
+        returns: keep(prev.returns),
+        courierSettlements: keep(prev.courierSettlements),
+        tickets: keep(prev.tickets),
+      };
+    });
+
+    setSyncQueue((prev) =>
+      prev.filter(
+        (q) => !q.docId.startsWith(prefix) && !q.clientOpId.startsWith(runId ? `testbot_${runId}_` : 'testbot_')
+      )
+    );
+
+    return removed;
+  }, []);
+
   const addAccount = useCallback(
     (account: Omit<Account, 'isSystem'>) => {
       setDb((prev) => {
@@ -1546,7 +2362,7 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
         }
         return {
           ...prev,
-          accounts: [...prev.accounts, { ...account, isSystem: false }].sort((a, b) =>
+          accounts: [...prev.accounts, { ...account, active: account.active ?? true, isSystem: false }].sort((a, b) =>
             a.code.localeCompare(b.code)
           ),
         };
@@ -1554,6 +2370,72 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       notify('حساب جدید به کدینگ حسابداری افزوده شد.');
     },
     [notify]
+  );
+
+  const updateAccount = useCallback(
+    (originalCode: string, patch: Partial<Account>): boolean => {
+      const nextCode = (patch.code ?? originalCode).trim();
+      if (!nextCode) {
+        notify('کد حساب نمی‌تواند خالی باشد.', 'error');
+        return false;
+      }
+      if (nextCode !== originalCode && db.accounts.some((a) => a.code === nextCode)) {
+        notify('این کد حساب قبلاً ثبت شده است.', 'error');
+        return false;
+      }
+      setDb((prev) => ({
+        ...prev,
+        accounts: prev.accounts
+          .map((a) => (a.code === originalCode ? { ...a, ...patch, code: nextCode } : a))
+          .sort((a, b) => a.code.localeCompare(b.code)),
+        journalEntries:
+          nextCode !== originalCode
+            ? prev.journalEntries.map((je) => ({
+                ...je,
+                lines: je.lines.map((l) =>
+                  l.accountCode === originalCode
+                    ? { ...l, accountCode: nextCode, accountName: patch.name || l.accountName }
+                    : l
+                ),
+              }))
+            : patch.name
+              ? prev.journalEntries.map((je) => ({
+                  ...je,
+                  lines: je.lines.map((l) =>
+                    l.accountCode === originalCode ? { ...l, accountName: patch.name! } : l
+                  ),
+                }))
+              : prev.journalEntries,
+      }));
+      notify('اطلاعات حساب در کدینگ به‌روزرسانی شد.');
+      return true;
+    },
+    [db.accounts, notify]
+  );
+
+  const deleteAccount = useCallback(
+    (code: string): boolean => {
+      const target = db.accounts.find((a) => a.code === code);
+      if (!target) return false;
+      if (target.isSystem) {
+        notify('حساب‌های پایه‌ای سیستمی قابل حذف نیستند.', 'warning');
+        return false;
+      }
+      const usedInJe = db.journalEntries.some((je) => je.lines.some((l) => l.accountCode === code));
+      if (usedInJe) {
+        notify('این حساب دارای گردش سند است و قابل حذف نیست.', 'error');
+        return false;
+      }
+      const hasChild = db.accounts.some((a) => a.parentCode === code);
+      if (hasChild) {
+        notify('ابتدا زیرمجموعه‌های این حساب را حذف یا منتقل کنید.', 'error');
+        return false;
+      }
+      setDb((prev) => ({ ...prev, accounts: prev.accounts.filter((a) => a.code !== code) }));
+      notify('حساب از کدینگ حذف شد.', 'info');
+      return true;
+    },
+    [db.accounts, db.journalEntries, notify]
   );
 
   const addJournalEntry: RestaurantContextValue['addJournalEntry'] = useCallback(
@@ -1564,29 +2446,128 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
         notify('سند نامتوازن است! جمع بدهکار و بستانکار باید دقیقاً برابر باشد.', 'error');
         return false;
       }
+      let createdMeta: { id: string; entryNumber: string; totalDebit: number; description: string; branchId?: string } | null = null;
       setDb((prev) => {
         const nextNum =
           prev.journalEntries.reduce((max, e) => {
             const n = parseInt(e.entryNumber, 10);
             return Number.isFinite(n) && n > max ? n : max;
           }, 0) + 1;
+        const jeId = makeId('je');
         const created: JournalEntry = {
-          id: makeId('je'),
+          id: jeId,
           entryNumber: String(nextNum),
           date: entry.date,
           createdAt: new Date().toISOString(),
           description: entry.description,
           source: entry.source,
           reference: entry.reference,
+          branchId: entry.branchId || prev.branches[0]?.id,
           lines: entry.lines.filter((l) => l.debit > 0 || l.credit > 0),
           createdBy: prev.settings.operatorName,
+          syncStatus: 'queued_offline',
+        };
+        createdMeta = {
+          id: jeId,
+          entryNumber: created.entryNumber,
+          totalDebit,
+          description: created.description,
+          branchId: created.branchId,
         };
         return { ...prev, journalEntries: [created, ...prev.journalEntries] };
       });
+      if (createdMeta) {
+        const m = createdMeta as { id: string; entryNumber: string; totalDebit: number; description: string; branchId?: string };
+        enqueueSqlOperation({
+          kind: 'journal_entry',
+          docId: m.id,
+          docNumber: `JE-${m.entryNumber}`,
+          amount: m.totalDebit,
+          summary: m.description,
+          branchId: m.branchId,
+        });
+      }
       notify('سند حسابداری دوطرفه با موفقیت ثبت شد.');
       return true;
     },
+    [enqueueSqlOperation, notify]
+  );
+
+  const updateJournalEntry = useCallback(
+    (
+      entryId: string,
+      patch: { date: string; description: string; reference?: string; branchId?: string; lines: JournalLine[] }
+    ): boolean => {
+      const totalDebit = patch.lines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
+      const totalCredit = patch.lines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
+      if (totalDebit <= 0 || Math.abs(totalDebit - totalCredit) > 1) {
+        notify('سند ویرایش‌شده نامتوازن است! جمع بدهکار و بستانکار باید برابر باشد.', 'error');
+        return false;
+      }
+      setDb((prev) => ({
+        ...prev,
+        journalEntries: prev.journalEntries.map((je) =>
+          je.id === entryId
+            ? {
+                ...je,
+                date: patch.date,
+                description: patch.description,
+                reference: patch.reference,
+                branchId: patch.branchId ?? je.branchId,
+                lines: patch.lines.filter((l) => l.debit > 0 || l.credit > 0),
+              }
+            : je
+        ),
+        auditLogs: [
+          {
+            id: makeId('aud'),
+            createdAt: new Date().toISOString(),
+            actorName: prev.settings.operatorName,
+            actorRole: prev.users.find((u) => u.id === prev.activeUserId)?.role || 'accountant',
+            action: 'ویرایش سند حسابداری',
+            entity: entryId,
+            details: patch.description,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      notify('سند حسابداری با موفقیت ویرایش شد.');
+      return true;
+    },
     [notify]
+  );
+
+  const deleteJournalEntry = useCallback(
+    (entryId: string) => {
+      if (isDocDeleteLocked(entryId)) {
+        notify('این سند هنوز شماره دائم از سرور SQL دریافت نکرده و حذف آن قفل است.', 'warning');
+        return;
+      }
+      setDb((prev) => {
+        const target = prev.journalEntries.find((j) => j.id === entryId);
+        if (target?.syncStatus === 'queued_offline' || target?.syncStatus === 'sending' || target?.syncStatus === 'failed') {
+          return prev;
+        }
+        return {
+          ...prev,
+          journalEntries: prev.journalEntries.filter((j) => j.id !== entryId),
+          auditLogs: [
+            {
+              id: makeId('aud'),
+              createdAt: new Date().toISOString(),
+              actorName: prev.settings.operatorName,
+              actorRole: prev.users.find((u) => u.id === prev.activeUserId)?.role || 'admin',
+              action: 'حذف سند حسابداری',
+              entity: target ? `سند #${target.entryNumber}` : entryId,
+              details: target?.description || '',
+            },
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      notify('سند حسابداری حذف شد.', 'info');
+    },
+    [isDocDeleteLocked, notify]
   );
 
   const updateTaxInvoiceStatus = useCallback(
@@ -1903,6 +2884,7 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
   const createWarehouseDocument: RestaurantContextValue['createWarehouseDocument'] = useCallback(
     (input) => {
       if (!input.lines.length) return;
+      let wdMeta: { id: string; docNumber: string; totalValue: number; reason: string; branchId: string } | null = null;
       setDb((prev) => {
         const nowIso = new Date().toISOString();
         const totalValue = input.lines.reduce((s, l) => s + l.totalCost, 0);
@@ -1915,8 +2897,9 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
                 ? 'TRN'
                 : 'WST';
         const docNumber = `${prefix}-${201 + prev.warehouseDocs.length}`;
+        const docId = makeId('wd');
         const doc: WarehouseDocument = {
-          id: makeId('wd'),
+          id: docId,
           docNumber,
           date: todayIsoDate(),
           createdAt: nowIso,
@@ -1930,7 +2913,9 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           totalValue,
           operator: prev.settings.operatorName,
           note: input.note,
+          syncStatus: 'queued_offline',
         };
+        wdMeta = { id: docId, docNumber, totalValue, reason: input.reason, branchId: input.branchId };
 
         const deltaMap = new Map<string, number>();
         const newMovements: StockMovement[] = [];
@@ -2027,19 +3012,32 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           journalEntries,
         };
       });
+      if (wdMeta) {
+        const m = wdMeta as { id: string; docNumber: string; totalValue: number; reason: string; branchId: string };
+        enqueueSqlOperation({
+          kind: 'warehouse_doc',
+          docId: m.id,
+          docNumber: m.docNumber,
+          amount: m.totalValue,
+          summary: `سند انبار ${m.docNumber} — ${m.reason}`,
+          branchId: m.branchId,
+        });
+      }
       notify('سند انبار ثبت شد و موجودی و اسناد حسابداری خودکار به‌روزرسانی گردید.');
     },
-    [notify]
+    [enqueueSqlOperation, notify]
   );
 
   const createPurchaseOrder: RestaurantContextValue['createPurchaseOrder'] = useCallback(
     (input) => {
       if (!input.lines.length) return;
+      let poMeta: { id: string; poNumber: string; totalAmount: number; supplierName: string; branchId: string } | null = null;
       setDb((prev) => {
         const subtotal = input.lines.reduce((s, l) => s + l.totalCost, 0);
         const vatAmount = input.includeVat ? Math.round((subtotal * prev.settings.taxPercent) / 100) : 0;
+        const poId = makeId('po');
         const po: PurchaseOrder = {
-          id: makeId('po'),
+          id: poId,
           poNumber: `PO-${8821 + prev.purchaseOrders.length}`,
           date: todayIsoDate(),
           createdAt: new Date().toISOString(),
@@ -2055,12 +3053,25 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           vatAmount,
           totalAmount: subtotal + vatAmount,
           note: input.note,
+          syncStatus: 'queued_offline',
         };
+        poMeta = { id: poId, poNumber: po.poNumber, totalAmount: po.totalAmount, supplierName: po.supplierName, branchId: po.branchId };
         return { ...prev, purchaseOrders: [po, ...prev.purchaseOrders] };
       });
+      if (poMeta) {
+        const m = poMeta as { id: string; poNumber: string; totalAmount: number; supplierName: string; branchId: string };
+        enqueueSqlOperation({
+          kind: 'purchase_order',
+          docId: m.id,
+          docNumber: m.poNumber,
+          amount: m.totalAmount,
+          summary: `فاکتور خرید ${m.poNumber} از ${m.supplierName}`,
+          branchId: m.branchId,
+        });
+      }
       notify('سفارش خرید کالا ثبت شد.');
     },
-    [notify]
+    [enqueueSqlOperation, notify]
   );
 
   const receivePurchaseOrder = useCallback(
@@ -2410,6 +3421,7 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
   const createTreasuryVoucher: RestaurantContextValue['createTreasuryVoucher'] = useCallback(
     (input) => {
       if (input.amount <= 0) return;
+      let tvMeta: { id: string; voucherNumber: string; amount: number; summary: string } | null = null;
       setDb((prev) => {
         const nowIso = new Date().toISOString();
         const actor = prev.users.find((u) => u.id === prev.activeUserId);
@@ -2418,9 +3430,10 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
         const voucherNumber = `${prefix}-${501 + prev.treasuryVouchers.length}`;
         const contraName = accMap.get(input.contraAccountCode) || input.contraAccountCode;
         const cashBankName = accMap.get(input.cashBankAccountCode) || 'بانک / صندوق';
+        const tvId = makeId('tv');
 
         const voucher: TreasuryVoucher = {
-          id: makeId('tv'),
+          id: tvId,
           voucherNumber,
           type: input.type,
           date: input.date,
@@ -2434,6 +3447,13 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           trackingCode: input.trackingCode?.trim() || undefined,
           description: input.description.trim() || `${input.type === 'receipt' ? 'دریافت از' : 'پرداخت به'} ${input.partyName}`,
           createdBy: actor?.fullName || prev.settings.operatorName,
+          syncStatus: 'queued_offline',
+        };
+        tvMeta = {
+          id: tvId,
+          voucherNumber,
+          amount: input.amount,
+          summary: `${input.type === 'receipt' ? 'سند دریافت' : 'سند پرداخت'} ${voucherNumber} — ${voucher.partyName}`,
         };
 
         const nextJeSeq =
@@ -2482,13 +3502,23 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           auditLogs: [aud, ...prev.auditLogs],
         };
       });
+      if (tvMeta) {
+        const m = tvMeta as { id: string; voucherNumber: string; amount: number; summary: string };
+        enqueueSqlOperation({
+          kind: 'treasury_voucher',
+          docId: m.id,
+          docNumber: m.voucherNumber,
+          amount: m.amount,
+          summary: m.summary,
+        });
+      }
       notify(
         input.type === 'receipt'
           ? 'سند دریافت ثبت شد و قید حسابداری دوطرفه به‌طور خودکار صادر گردید.'
           : 'سند پرداخت ثبت شد و قید حسابداری دوطرفه به‌طور خودکار صادر گردید.'
       );
     },
-    [notify]
+    [enqueueSqlOperation, notify]
   );
 
   const queueBaleInvoiceForOrder = useCallback(
@@ -2560,6 +3590,159 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
     }));
   }, []);
 
+  const loginWithPassword = useCallback(
+    async (username: string, password: string): Promise<SqlAuthResult> => {
+      const res = await authenticateWithPasswordSql(db, username, password);
+      if (!res.ok || !res.user || !res.sessionToken) return res;
+      const nowIso = res.user.lastLoginAt || new Date().toISOString();
+      setAuthSession({
+        token: res.sessionToken,
+        userId: res.user.id,
+        username: res.user.username,
+        fullName: res.user.fullName,
+        role: res.user.role,
+        loginMethod: 'password',
+        loggedInAt: nowIso,
+      });
+      setDb((prev) => ({
+        ...prev,
+        activeUserId: res.user!.id,
+        settings: { ...prev.settings, operatorName: res.user!.fullName },
+        users: prev.users.map((u) =>
+          u.id === res.user!.id ? { ...u, lastLoginAt: nowIso } : u
+        ),
+        auditLogs: [
+          {
+            id: makeId('aud'),
+            createdAt: nowIso,
+            actorName: res.user!.fullName,
+            actorRole: res.user!.role,
+            action: 'ورود به سیستم (SQL)',
+            entity: `@${res.user!.username}`,
+            details: `احراز هویت موفق با رمز عبور هش‌شده در جدول system_users (${res.elapsedMs ?? 0}ms)`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      notify(`خوش آمدید، ${res.user.fullName}.`);
+      return res;
+    },
+    [db, notify]
+  );
+
+  const loginWithPin = useCallback(
+    async (userIdOrUsername: string, pin: string): Promise<SqlAuthResult> => {
+      const res = await authenticateWithPinSql(db, userIdOrUsername, pin);
+      if (!res.ok || !res.user || !res.sessionToken) return res;
+      const nowIso = res.user.lastLoginAt || new Date().toISOString();
+      setAuthSession({
+        token: res.sessionToken,
+        userId: res.user.id,
+        username: res.user.username,
+        fullName: res.user.fullName,
+        role: res.user.role,
+        loginMethod: 'pin',
+        loggedInAt: nowIso,
+      });
+      setDb((prev) => ({
+        ...prev,
+        activeUserId: res.user!.id,
+        settings: { ...prev.settings, operatorName: res.user!.fullName },
+        users: prev.users.map((u) =>
+          u.id === res.user!.id ? { ...u, lastLoginAt: nowIso } : u
+        ),
+        auditLogs: [
+          {
+            id: makeId('aud'),
+            createdAt: nowIso,
+            actorName: res.user!.fullName,
+            actorRole: res.user!.role,
+            action: 'ورود سریع با پین (SQL)',
+            entity: `@${res.user!.username}`,
+            details: `احراز هویت موفق با پین هش‌شده در جدول system_users (${res.elapsedMs ?? 0}ms)`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      notify(`خوش آمدید، ${res.user.fullName}.`);
+      return res;
+    },
+    [db, notify]
+  );
+
+  const registerUserAndLogin = useCallback(
+    async (input: {
+      fullName: string;
+      username: string;
+      password: string;
+      pinCode: string;
+      role: SystemUser['role'];
+      permissions: SystemUser['permissions'];
+      adminUsername?: string;
+      adminPassword?: string;
+    }): Promise<SqlAuthResult> => {
+      const res = await registerUserWithSql(db, {
+        ...input,
+        bypassAdminCheck: false,
+      });
+      if (!res.ok || !res.user || !res.sessionToken) return res;
+      const nowIso = res.user.createdAt || new Date().toISOString();
+      setDb((prev) => ({
+        ...prev,
+        users: [...prev.users, res.user!],
+        activeUserId: res.user!.id,
+        settings: { ...prev.settings, operatorName: res.user!.fullName },
+        auditLogs: [
+          {
+            id: makeId('aud'),
+            createdAt: nowIso,
+            actorName: res.user!.fullName,
+            actorRole: res.user!.role,
+            action: 'تعریف کاربر جدید در SQL',
+            entity: `@${res.user!.username}`,
+            details: `درج رکورد کاربر جدید در جدول system_users با رمز هش‌شده (نقش: ${res.user!.role})`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      setAuthSession({
+        token: res.sessionToken,
+        userId: res.user.id,
+        username: res.user.username,
+        fullName: res.user.fullName,
+        role: res.user.role,
+        loginMethod: 'registration',
+        loggedInAt: nowIso,
+      });
+      notify(`حساب «${res.user.fullName}» در دیتابیس SQL ثبت شد و وارد شدید.`);
+      return res;
+    },
+    [db, notify]
+  );
+
+  const logout = useCallback(() => {
+    const actor = authSession;
+    setAuthSession(null);
+    if (actor) {
+      setDb((prev) => ({
+        ...prev,
+        auditLogs: [
+          {
+            id: makeId('aud'),
+            createdAt: new Date().toISOString(),
+            actorName: actor.fullName,
+            actorRole: actor.role,
+            action: 'خروج از سیستم',
+            entity: `@${actor.username}`,
+            details: 'نشست کاری کاربر با موفقیت بسته شد.',
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+    }
+    notify('از حساب کاربری خارج شدید.', 'info');
+  }, [authSession, notify]);
+
   const switchActiveUser = useCallback(
     (userId: string) => {
       const target = db.users.find((u) => u.id === userId);
@@ -2569,6 +3752,17 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
         activeUserId: userId,
         settings: { ...prev.settings, operatorName: target.fullName },
       }));
+      setAuthSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              userId: target.id,
+              username: target.username,
+              fullName: target.fullName,
+              role: target.role,
+            }
+          : prev
+      );
       notify(`کاربر فعال به «${target.fullName}» تغییر یافت.`, 'info');
     },
     [db.users, notify]
@@ -2579,7 +3773,7 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       setDb((prev) => {
         const actor = prev.users.find((u) => u.id === prev.activeUserId);
         const users = user.id
-          ? prev.users.map((u) => (u.id === user.id ? ({ ...user, id: user.id } as SystemUser) : u))
+          ? prev.users.map((u) => (u.id === user.id ? ({ ...u, ...user, id: user.id } as SystemUser) : u))
           : [...prev.users, { ...user, id: makeId('usr') }];
         const aud: AuditLogEntry = {
           id: makeId('aud'),
@@ -2595,6 +3789,132 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       notify('اطلاعات کاربر و سطوح دسترسی ذخیره شد.');
     },
     [notify]
+  );
+
+  const saveUserWithPassword = useCallback(
+    async (input: {
+      id?: string;
+      fullName: string;
+      username: string;
+      role: SystemUser['role'];
+      password?: string;
+      pinCode?: string;
+      active: boolean;
+      permissions: SystemUser['permissions'];
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const cleanName = input.fullName.trim();
+      const cleanUser = input.username.trim().toLowerCase();
+      if (!cleanName || cleanName.length < 2) {
+        return { ok: false, error: 'نام و نام خانوادگی معتبر وارد کنید.' };
+      }
+      if (!/^[a-zA-Z0-9._-]{3,32}$/.test(cleanUser)) {
+        return { ok: false, error: 'نام کاربری باید ۳ تا ۳۲ کاراکتر انگلیسی/عدد باشد.' };
+      }
+
+      if (!input.id) {
+        const pwd = input.password || input.pinCode || '';
+        const res = await registerUserWithSql(db, {
+          fullName: cleanName,
+          username: cleanUser,
+          password: pwd,
+          pinCode: input.pinCode || pwd,
+          role: input.role,
+          permissions: input.permissions,
+          active: input.active,
+          bypassAdminCheck: true,
+        });
+        if (!res.ok || !res.user) return { ok: false, error: res.error };
+        setDb((prev) => {
+          const actor = prev.users.find((u) => u.id === prev.activeUserId);
+          return {
+            ...prev,
+            users: [...prev.users, res.user!],
+            auditLogs: [
+              {
+                id: makeId('aud'),
+                createdAt: new Date().toISOString(),
+                actorName: actor?.fullName || prev.settings.operatorName,
+                actorRole: actor?.role || 'admin',
+                action: 'تعریف کاربر جدید (SQL)',
+                entity: cleanName,
+                details: `نام کاربری: @${cleanUser} · نقش: ${input.role} · هش‌شده در system_users`,
+              },
+              ...prev.auditLogs,
+            ],
+          };
+        });
+        notify('کاربر جدید در جدول SQL ذخیره شد.');
+        return { ok: true };
+      }
+
+      // Update existing user
+      const duplicate = db.users.some(
+        (u) => u.id !== input.id && u.username.toLowerCase() === cleanUser
+      );
+      if (duplicate) {
+        return { ok: false, error: 'این نام کاربری متعلق به کاربر دیگری است.' };
+      }
+
+      const existing = db.users.find((u) => u.id === input.id);
+      if (!existing) return { ok: false, error: 'کاربر یافت نشد.' };
+
+      let passwordHash = existing.passwordHash;
+      let passwordSalt = existing.passwordSalt;
+      if (input.password && input.password.trim().length > 0) {
+        if (input.password.length < 4) {
+          return { ok: false, error: 'رمز عبور جدید باید حداقل ۴ کاراکتر باشد.' };
+        }
+        passwordSalt = generateSalt();
+        passwordHash = await hashSecret(input.password, passwordSalt);
+      }
+
+      let pinHash = existing.pinHash;
+      let pinSalt = existing.pinSalt;
+      if (input.pinCode && input.pinCode.trim().length > 0) {
+        if (!/^\d{4,8}$/.test(input.pinCode.trim())) {
+          return { ok: false, error: 'کد پین باید ۴ تا ۸ رقم عددی باشد.' };
+        }
+        pinSalt = generateSalt();
+        pinHash = await hashSecret(input.pinCode.trim(), pinSalt);
+      }
+
+      const updated: SystemUser = {
+        ...existing,
+        fullName: cleanName,
+        username: cleanUser,
+        role: input.role,
+        active: input.active,
+        permissions: input.permissions,
+        pinCode: '',
+        passwordHash,
+        passwordSalt,
+        pinHash,
+        pinSalt,
+      };
+
+      setDb((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.activeUserId);
+        return {
+          ...prev,
+          users: prev.users.map((u) => (u.id === input.id ? updated : u)),
+          auditLogs: [
+            {
+              id: makeId('aud'),
+              createdAt: new Date().toISOString(),
+              actorName: actor?.fullName || prev.settings.operatorName,
+              actorRole: actor?.role || 'admin',
+              action: 'ویرایش کاربر و دسترسی (SQL)',
+              entity: cleanName,
+              details: `نام کاربری: @${cleanUser} · نقش: ${input.role}`,
+            },
+            ...prev.auditLogs,
+          ],
+        };
+      });
+      notify('اطلاعات کاربر و رمز/پین در دیتابیس SQL به‌روزرسانی شد.');
+      return { ok: true };
+    },
+    [db, notify]
   );
 
   const deleteUser = useCallback(
@@ -2854,7 +4174,8 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       courierId: string,
       deliveryFee?: number,
       deliveryAddress?: string,
-      paymentStatus?: OrderPaymentStatus
+      paymentStatus?: OrderPaymentStatus,
+      estimatedDeliveryTime?: string
     ) => {
       setDb((prev) => {
         const courier = prev.couriers.find((c) => c.id === courierId);
@@ -2875,6 +4196,8 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
               courierStatus: courier ? 'assigned' : 'unassigned',
               deliveryFee: nextFee,
               deliveryAddress: deliveryAddress !== undefined ? deliveryAddress.trim() : o.deliveryAddress,
+              estimatedDeliveryTime:
+                estimatedDeliveryTime !== undefined ? estimatedDeliveryTime.trim() || undefined : o.estimatedDeliveryTime,
               paymentStatus: paymentStatus || o.paymentStatus || 'cod',
               total: Math.max(0, o.total + feeDiff),
               statusHistory: [
@@ -2883,14 +4206,16 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
                   status: o.status,
                   at,
                   by: actorName,
-                  note: courier ? `تخصیص به پیک ${courier.name} (کرایه ${nextFee.toLocaleString('fa-IR')} ت)` : 'پیک برداشته شد',
+                  note: courier
+                    ? `تخصیص به پیک ${courier.name} (کرایه ${nextFee.toLocaleString('fa-IR')} ت)${estimatedDeliveryTime ? ` · تحویل تخمینی ${estimatedDeliveryTime}` : ''}`
+                    : 'پیک برداشته شد',
                 },
               ],
             };
           }),
         };
       });
-      notify('اطلاعات پیک و هزینه ارسال سفارش ثبت شد.');
+      notify('اطلاعات پیک، ساعت تحویل و هزینه ارسال سفارش ثبت شد.');
     },
     [notify]
   );
@@ -2911,6 +4236,8 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
               ...o,
               courierStatus,
               status: nextOrderStatus,
+              pickedUpAt: courierStatus === 'picked_up' ? o.pickedUpAt || at : o.pickedUpAt,
+              deliveredAt: courierStatus === 'delivered' ? at : o.deliveredAt,
               statusHistory: [
                 ...(o.statusHistory || []),
                 {
@@ -2931,7 +4258,7 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           }),
         };
       });
-      notify('وضعیت ارسال پیک به‌روزرسانی شد.');
+      notify('وضعیت و زمان تحویل پیک به‌روزرسانی شد.');
     },
     [notify]
   );
@@ -3145,6 +4472,8 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
               courierSettled: true,
               courierSettlementId: settlementId,
               courierStatus: 'delivered' as const,
+              deliveredAt: o.deliveredAt || createdAt,
+              settledAt: createdAt,
               paymentStatus: 'paid' as const,
               status: 'completed' as const,
               statusHistory: [
@@ -3174,9 +4503,16 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
           ],
         };
       });
+      enqueueSqlOperation({
+        kind: 'courier_settlement',
+        docId: input.orderIds[0],
+        docNumber: `CS-${input.orderIds.length}`,
+        amount: 0,
+        summary: `تسویه حساب پیک (${input.orderIds.length} سفارش)`,
+      });
       notify('تسویه حساب پیک ثبت و سند حسابداری آن به‌صورت خودکار صادر شد.');
     },
-    [notify]
+    [enqueueSqlOperation, notify]
   );
 
   const amendOrder = useCallback(
@@ -3470,10 +4806,1393 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
     [notify]
   );
 
+  const upsertCheque = useCallback(
+    (cheque: Omit<ChequeRecord, 'id' | 'createdAt'> & { id?: string }) => {
+      setDb((prev) => {
+        const accName = (code: string) => prev.accounts.find((a) => a.code === code)?.name || code;
+        if (cheque.id) {
+          return {
+            ...prev,
+            cheques: prev.cheques.map((c) => (c.id === cheque.id ? { ...c, ...cheque } : c)),
+          };
+        }
+        const created: ChequeRecord = {
+          ...cheque,
+          id: makeId('chq'),
+          createdAt: new Date().toISOString(),
+        };
+        const nextJeNum =
+          prev.journalEntries.reduce((max, e) => {
+            const n = parseInt(e.entryNumber, 10);
+            return Number.isFinite(n) && n > max ? n : max;
+          }, 0) + 1;
+        const je: JournalEntry = {
+          id: makeId('je'),
+          entryNumber: String(nextJeNum),
+          date: created.issueDate,
+          createdAt: created.createdAt,
+          description:
+            created.type === 'receivable'
+              ? `دریافت چک #${created.chequeNumber} از ${created.partyName}`
+              : `صدور چک #${created.chequeNumber} برای ${created.partyName}`,
+          source: created.type === 'receivable' ? 'receipt' : 'payment',
+          reference: created.sayadiId || created.chequeNumber,
+          branchId: created.branchId || prev.branches[0]?.id,
+          createdBy: prev.settings.operatorName,
+          lines:
+            created.type === 'receivable'
+              ? [
+                  { accountCode: '105', accountName: accName('105'), debit: created.amount, credit: 0 },
+                  { accountCode: '104', accountName: accName('104'), debit: 0, credit: created.amount },
+                ]
+              : [
+                  { accountCode: '201', accountName: accName('201'), debit: created.amount, credit: 0 },
+                  { accountCode: '205', accountName: accName('205'), debit: 0, credit: created.amount },
+                ],
+        };
+        return { ...prev, cheques: [created, ...prev.cheques], journalEntries: [je, ...prev.journalEntries] };
+      });
+      notify('اطلاعات چک ثبت و سند دوطرفه آن صادر شد.');
+    },
+    [notify]
+  );
+
+  const updateChequeStatus = useCallback(
+    (chequeId: string, status: ChequeStatus) => {
+      setDb((prev) => {
+        const ch = prev.cheques.find((c) => c.id === chequeId);
+        if (!ch || ch.status === status) return prev;
+        const accName = (code: string) => prev.accounts.find((a) => a.code === code)?.name || code;
+        const journalEntries = [...prev.journalEntries];
+        if (status === 'cleared' && ch.status !== 'cleared') {
+          const nextNum =
+            journalEntries.reduce((max, e) => {
+              const n = parseInt(e.entryNumber, 10);
+              return Number.isFinite(n) && n > max ? n : max;
+            }, 0) + 1;
+          journalEntries.unshift({
+            id: makeId('je'),
+            entryNumber: String(nextNum),
+            date: todayIsoDate(),
+            createdAt: new Date().toISOString(),
+            description: `وصول / پاس شدن چک #${ch.chequeNumber} (${ch.partyName})`,
+            source: ch.type === 'receivable' ? 'receipt' : 'payment',
+            reference: ch.chequeNumber,
+            branchId: ch.branchId || prev.branches[0]?.id,
+            createdBy: prev.settings.operatorName,
+            lines:
+              ch.type === 'receivable'
+                ? [
+                    { accountCode: ch.accountCode || '102', accountName: accName(ch.accountCode || '102'), debit: ch.amount, credit: 0 },
+                    { accountCode: '105', accountName: accName('105'), debit: 0, credit: ch.amount },
+                  ]
+                : [
+                    { accountCode: '205', accountName: accName('205'), debit: ch.amount, credit: 0 },
+                    { accountCode: ch.accountCode || '102', accountName: accName(ch.accountCode || '102'), debit: 0, credit: ch.amount },
+                  ],
+          });
+        }
+        return {
+          ...prev,
+          cheques: prev.cheques.map((c) => (c.id === chequeId ? { ...c, status } : c)),
+          journalEntries,
+        };
+      });
+      notify('وضعیت چک به‌روزرسانی شد.');
+    },
+    [notify]
+  );
+
+  const deleteCheque = useCallback(
+    (chequeId: string) => {
+      setDb((prev) => ({ ...prev, cheques: prev.cheques.filter((c) => c.id !== chequeId) }));
+      notify('رکورد چک حذف شد.', 'info');
+    },
+    [notify]
+  );
+
+  const transferBetweenTreasuryAccounts = useCallback(
+    (input: {
+      fromAccountCode: string;
+      toAccountCode: string;
+      amount: number;
+      date: string;
+      trackingCode?: string;
+      description: string;
+      branchId?: string;
+    }): boolean => {
+      if (input.fromAccountCode === input.toAccountCode || input.amount <= 0) {
+        notify('حساب مبدأ، مقصد و مبلغ انتقال را به‌درستی وارد کنید.', 'error');
+        return false;
+      }
+      setDb((prev) => {
+        const accName = (code: string) => prev.accounts.find((a) => a.code === code)?.name || code;
+        const nextNum =
+          prev.journalEntries.reduce((max, e) => {
+            const n = parseInt(e.entryNumber, 10);
+            return Number.isFinite(n) && n > max ? n : max;
+          }, 0) + 1;
+        const je: JournalEntry = {
+          id: makeId('je'),
+          entryNumber: String(nextNum),
+          date: input.date,
+          createdAt: new Date().toISOString(),
+          description: input.description || `انتقال وجه از ${accName(input.fromAccountCode)} به ${accName(input.toAccountCode)}`,
+          source: 'manual',
+          reference: input.trackingCode || undefined,
+          branchId: input.branchId || prev.branches[0]?.id,
+          createdBy: prev.settings.operatorName,
+          lines: [
+            { accountCode: input.toAccountCode, accountName: accName(input.toAccountCode), debit: input.amount, credit: 0 },
+            { accountCode: input.fromAccountCode, accountName: accName(input.fromAccountCode), debit: 0, credit: input.amount },
+          ],
+        };
+        return { ...prev, journalEntries: [je, ...prev.journalEntries] };
+      });
+      notify('انتقال وجه بین حساب‌ها ثبت و سند دوطرفه صادر شد.');
+      return true;
+    },
+    [notify]
+  );
+
+  const setDocumentsHidden = useCallback(
+    (kind: WorkbenchDocKind, ids: string[], hidden: boolean, reason?: string) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      const nowIso = new Date().toISOString();
+      setDb((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.activeUserId);
+        const actorName = actor?.fullName || prev.settings.operatorName;
+        const patch = <T extends { id: string }>(arr: T[]): T[] =>
+          arr.map((item) =>
+            idSet.has(item.id)
+              ? ({
+                  ...item,
+                  isHidden: hidden,
+                  hiddenReason: hidden ? reason || 'مخفی‌شده از کارتابل اسناد' : undefined,
+                  hiddenBy: hidden ? actorName : undefined,
+                  hiddenAt: hidden ? nowIso : undefined,
+                } as T)
+              : item
+          );
+        const aud: AuditLogEntry = {
+          id: makeId('aud'),
+          createdAt: nowIso,
+          actorName,
+          actorRole: actor?.role || 'admin',
+          action: hidden ? 'مخفی‌سازی سند در کارتابل' : 'بازگردانی نمایش سند',
+          entity: `${kind} (${ids.length} سند)`,
+          details: reason || (hidden ? 'عدم نمایش در گزارشات و تراز مالی' : 'بازگردانی به محاسبات مالی'),
+        };
+        return {
+          ...prev,
+          journalEntries: kind === 'journal_entry' ? patch(prev.journalEntries) : prev.journalEntries,
+          orders: kind === 'order' ? patch(prev.orders) : prev.orders,
+          treasuryVouchers: kind === 'treasury_voucher' ? patch(prev.treasuryVouchers) : prev.treasuryVouchers,
+          warehouseDocs: kind === 'warehouse_doc' ? patch(prev.warehouseDocs) : prev.warehouseDocs,
+          purchaseOrders: kind === 'purchase_order' ? patch(prev.purchaseOrders) : prev.purchaseOrders,
+          taxInvoices: kind === 'tax_invoice' ? patch(prev.taxInvoices) : prev.taxInvoices,
+          auditLogs: [aud, ...prev.auditLogs],
+        };
+      });
+      notify(hidden ? `${ids.length} سند از سیستم مالی و گزارشات مخفی شد.` : `${ids.length} سند مجدداً فعال و نمایان شد.`);
+    },
+    [notify]
+  );
+
+  const updateWarehouseDocMeta = useCallback(
+    (docId: string, patch: { date?: string; reason?: string; note?: string; supplierName?: string }) => {
+      setDb((prev) => ({
+        ...prev,
+        warehouseDocs: prev.warehouseDocs.map((d) => (d.id === docId ? { ...d, ...patch } : d)),
+      }));
+      notify('سند انبار ویرایش شد.');
+    },
+    [notify]
+  );
+
+  const updateTreasuryVoucherMeta = useCallback(
+    (voucherId: string, patch: { date?: string; partyName?: string; description?: string; trackingCode?: string }) => {
+      setDb((prev) => ({
+        ...prev,
+        treasuryVouchers: prev.treasuryVouchers.map((v) => (v.id === voucherId ? { ...v, ...patch } : v)),
+      }));
+      notify('سند خزانه ویرایش شد.');
+    },
+    [notify]
+  );
+
+  const upsertPrintTemplate = useCallback(
+    (tpl: Omit<PrintTemplate, 'id' | 'updatedAt'> & { id?: string }): PrintTemplate => {
+      const saved: PrintTemplate = {
+        ...tpl,
+        id: tpl.id || makeId('tpl'),
+        updatedAt: todayIsoDate(),
+      };
+      setDb((prev) => {
+        const list = tpl.id
+          ? prev.printTemplates.map((t) => (t.id === tpl.id ? saved : t))
+          : [...prev.printTemplates, saved];
+        const normalized = saved.isDefault
+          ? list.map((t) => (t.docType === saved.docType ? { ...t, isDefault: t.id === saved.id } : t))
+          : list;
+        return { ...prev, printTemplates: normalized };
+      });
+      notify('قالب چاپی ذخیره شد.');
+      return saved;
+    },
+    [notify]
+  );
+
+  const duplicatePrintTemplate = useCallback(
+    (tplId: string) => {
+      setDb((prev) => {
+        const src = prev.printTemplates.find((t) => t.id === tplId);
+        if (!src) return prev;
+        const copy: PrintTemplate = {
+          ...src,
+          id: makeId('tpl'),
+          name: `${src.name} (کپی)`,
+          isDefault: false,
+          updatedAt: todayIsoDate(),
+        };
+        return { ...prev, printTemplates: [...prev.printTemplates, copy] };
+      });
+      notify('کپی جدید از قالب چاپی ایجاد شد.');
+    },
+    [notify]
+  );
+
+  const setDefaultPrintTemplate = useCallback(
+    (tplId: string) => {
+      setDb((prev) => {
+        const target = prev.printTemplates.find((t) => t.id === tplId);
+        if (!target) return prev;
+        return {
+          ...prev,
+          printTemplates: prev.printTemplates.map((t) =>
+            t.docType === target.docType ? { ...t, isDefault: t.id === tplId } : t
+          ),
+        };
+      });
+      notify('قالب پیش‌فرض چاپ به‌روزرسانی شد.');
+    },
+    [notify]
+  );
+
+  const deletePrintTemplate = useCallback(
+    (tplId: string) => {
+      setDb((prev) => {
+        if (prev.printTemplates.length <= 1) return prev;
+        return { ...prev, printTemplates: prev.printTemplates.filter((t) => t.id !== tplId) };
+      });
+      notify('قالب چاپی حذف شد.', 'info');
+    },
+    [notify]
+  );
+
+  const createAuditDatabase = useCallback(
+    (input: { name: string; code: string; fiscalYear: string; branchId?: string; description?: string }): AuditDatabaseProfile => {
+      const id = makeId('auddb');
+      const profile: AuditDatabaseProfile = {
+        id,
+        name: input.name.trim(),
+        code: input.code.trim().toUpperCase() || `AUD-${Date.now().toString().slice(-4)}`,
+        fiscalYear: input.fiscalYear.trim() || '۱۴۰۵',
+        branchId: input.branchId || undefined,
+        description: input.description?.trim() || undefined,
+        storageKey: `mizban_audit_db_${id}`,
+        createdAt: new Date().toISOString(),
+      };
+      setDb((prev) => ({
+        ...prev,
+        auditDatabases: [...prev.auditDatabases, profile],
+      }));
+      notify(`بانک اطلاعاتی دوم «${profile.name}» ایجاد و متصل شد.`);
+      return profile;
+    },
+    [notify]
+  );
+
+  const deleteAuditDatabase = useCallback(
+    (auditDbId: string) => {
+      setDb((prev) => {
+        const target = prev.auditDatabases.find((a) => a.id === auditDbId);
+        if (target) removeAuditPayload(target.storageKey);
+        return {
+          ...prev,
+          auditDatabases: prev.auditDatabases.filter((a) => a.id !== auditDbId),
+        };
+      });
+      notify('بانک اطلاعاتی دوم حذف شد.', 'info');
+    },
+    [notify]
+  );
+
+  const transferDocumentsToAuditDb = useCallback(
+    (input: {
+      targetDbId: string;
+      kind: WorkbenchDocKind;
+      ids: string[];
+      mode: 'copy' | 'move';
+      note?: string;
+    }): boolean => {
+      const profile = db.auditDatabases.find((a) => a.id === input.targetDbId);
+      if (!profile || input.ids.length === 0) {
+        notify('بانک مقصد و حداقل یک سند را انتخاب کنید.', 'warning');
+        return false;
+      }
+      const idSet = new Set(input.ids);
+      let totalAmount = 0;
+      let count = 0;
+
+      if (input.kind === 'journal_entry') {
+        const items = db.journalEntries.filter((x) => idSet.has(x.id));
+        count = items.length;
+        totalAmount = items.reduce((s, j) => s + j.lines.reduce((ls, l) => ls + l.debit, 0), 0);
+        appendDocsToAuditPayload(profile, { journalEntries: items });
+      } else if (input.kind === 'order') {
+        const items = db.orders.filter((x) => idSet.has(x.id));
+        count = items.length;
+        totalAmount = items.reduce((s, o) => s + o.total, 0);
+        appendDocsToAuditPayload(profile, { orders: items });
+      } else if (input.kind === 'treasury_voucher') {
+        const items = db.treasuryVouchers.filter((x) => idSet.has(x.id));
+        count = items.length;
+        totalAmount = items.reduce((s, v) => s + v.amount, 0);
+        appendDocsToAuditPayload(profile, { treasuryVouchers: items });
+      } else if (input.kind === 'warehouse_doc') {
+        const items = db.warehouseDocs.filter((x) => idSet.has(x.id));
+        count = items.length;
+        totalAmount = items.reduce((s, d) => s + d.totalValue, 0);
+        appendDocsToAuditPayload(profile, { warehouseDocs: items });
+      } else if (input.kind === 'purchase_order') {
+        const items = db.purchaseOrders.filter((x) => idSet.has(x.id));
+        count = items.length;
+        totalAmount = items.reduce((s, p) => s + p.totalAmount, 0);
+        appendDocsToAuditPayload(profile, { purchaseOrders: items });
+      } else if (input.kind === 'tax_invoice') {
+        const items = db.taxInvoices.filter((x) => idSet.has(x.id));
+        count = items.length;
+        totalAmount = items.reduce((s, t) => s + t.totalAmount, 0);
+        appendDocsToAuditPayload(profile, { taxInvoices: items });
+      }
+
+      if (count === 0) return false;
+
+      const transferLog: AuditTransferRecord = {
+        id: makeId('trf'),
+        transferredAt: new Date().toISOString(),
+        targetDbId: profile.id,
+        targetDbName: profile.name,
+        docKind: input.kind,
+        docCount: count,
+        totalAmount,
+        actorName: activeUser.fullName,
+        mode: input.mode,
+        direction: 'push',
+        isAutomatic: false,
+        note: input.note,
+      };
+
+      setDb((prev) => {
+        const hideMoved = <T extends { id: string }>(arr: T[]): T[] =>
+          input.mode === 'move'
+            ? arr.map((item) =>
+                idSet.has(item.id)
+                  ? ({
+                      ...item,
+                      isHidden: true,
+                      hiddenReason: `منتقل‌شده به ${profile.name}`,
+                      hiddenBy: activeUser.fullName,
+                      hiddenAt: transferLog.transferredAt,
+                    } as T)
+                  : item
+              )
+            : arr;
+        return {
+          ...prev,
+          journalEntries: input.kind === 'journal_entry' ? hideMoved(prev.journalEntries) : prev.journalEntries,
+          orders: input.kind === 'order' ? hideMoved(prev.orders) : prev.orders,
+          treasuryVouchers: input.kind === 'treasury_voucher' ? hideMoved(prev.treasuryVouchers) : prev.treasuryVouchers,
+          warehouseDocs: input.kind === 'warehouse_doc' ? hideMoved(prev.warehouseDocs) : prev.warehouseDocs,
+          purchaseOrders: input.kind === 'purchase_order' ? hideMoved(prev.purchaseOrders) : prev.purchaseOrders,
+          taxInvoices: input.kind === 'tax_invoice' ? hideMoved(prev.taxInvoices) : prev.taxInvoices,
+          auditTransfers: [transferLog, ...prev.auditTransfers],
+        };
+      });
+      notify(`${count} سند با موفقیت به «${profile.name}» ${input.mode === 'move' ? 'منتقل و از دفتر اصلی مخفی' : 'کپی'} شد.`);
+      return true;
+    },
+    [db, activeUser.fullName, notify]
+  );
+
+  const upsertAuditSyncRule = useCallback(
+    (input: Omit<AuditSyncRule, 'id' | 'createdAt'> & { id?: string }): AuditSyncRule => {
+      const existing = input.id ? db.auditSyncRules.find((r) => r.id === input.id) : undefined;
+      const saved: AuditSyncRule = {
+        ...input,
+        id: input.id || makeId('sync'),
+        createdAt: existing?.createdAt || new Date().toISOString(),
+        lastRunAt: existing?.lastRunAt,
+        lastSyncedCount: existing?.lastSyncedCount,
+      };
+      setDb((prev) => ({
+        ...prev,
+        auditSyncRules: input.id
+          ? prev.auditSyncRules.map((r) => (r.id === input.id ? saved : r))
+          : [saved, ...prev.auditSyncRules],
+      }));
+      notify(input.id ? 'قانون انتقال سیستمی به‌روزرسانی شد.' : 'قانون انتقال سیستمی جدید ایجاد شد.');
+      return saved;
+    },
+    [db.auditSyncRules, notify]
+  );
+
+  const toggleAuditSyncRule = useCallback(
+    (ruleId: string) => {
+      setDb((prev) => ({
+        ...prev,
+        auditSyncRules: prev.auditSyncRules.map((r) => (r.id === ruleId ? { ...r, active: !r.active } : r)),
+      }));
+    },
+    []
+  );
+
+  const deleteAuditSyncRule = useCallback(
+    (ruleId: string) => {
+      setDb((prev) => ({
+        ...prev,
+        auditSyncRules: prev.auditSyncRules.filter((r) => r.id !== ruleId),
+      }));
+      notify('قانون انتقال سیستمی حذف شد.', 'info');
+    },
+    [notify]
+  );
+
+  const runAuditSyncRules = useCallback(
+    (ruleId?: string, silent = false): number => {
+      const targetRules = db.auditSyncRules.filter((r) => (ruleId ? r.id === ruleId : r.active));
+      if (targetRules.length === 0) {
+        if (!silent) notify('قانون فعالی برای اجرای همگام‌سازی یافت نشد.', 'warning');
+        return 0;
+      }
+
+      const nowIso = new Date().toISOString();
+      const newLogs: AuditTransferRecord[] = [];
+      const movedIdsByKind: Record<WorkbenchDocKind, Map<string, string>> = {
+        journal_entry: new Map(),
+        order: new Map(),
+        treasury_voucher: new Map(),
+        warehouse_doc: new Map(),
+        purchase_order: new Map(),
+        tax_invoice: new Map(),
+      };
+      const ruleUpdates = new Map<string, { lastRunAt: string; delta: number }>();
+      let grandTotalSynced = 0;
+
+      for (const rule of targetRules) {
+        const profile = db.auditDatabases.find((a) => a.id === rule.targetDbId);
+        if (!profile) continue;
+        const payload = loadAuditPayload(profile);
+        let ruleSynced = 0;
+
+        const matchesCommon = (item: { isHidden?: boolean; branchId?: string }, amount: number) => {
+          if (rule.scope === 'visible_only' && item.isHidden) return false;
+          if (rule.scope === 'hidden_only' && !item.isHidden) return false;
+          if (rule.branchId && item.branchId && item.branchId !== rule.branchId) return false;
+          if (rule.minAmount && rule.minAmount > 0 && amount < rule.minAmount) return false;
+          return true;
+        };
+
+        for (const kind of rule.docKinds) {
+          if (kind === 'journal_entry') {
+            const existingIds = new Set(payload.journalEntries.map((x) => x.id));
+            const matched = db.journalEntries.filter((je) => {
+              if (existingIds.has(je.id)) return false;
+              const amt = je.lines.reduce((s, l) => s + l.debit, 0);
+              return matchesCommon(je, amt);
+            });
+            if (matched.length > 0) {
+              appendDocsToAuditPayload(profile, { journalEntries: matched });
+              const totalAmount = matched.reduce((s, j) => s + j.lines.reduce((ls, l) => ls + l.debit, 0), 0);
+              if (rule.mode === 'move') {
+                matched.forEach((m) => movedIdsByKind.journal_entry.set(m.id, profile.name));
+              }
+              ruleSynced += matched.length;
+              newLogs.push({
+                id: makeId('trf'),
+                transferredAt: nowIso,
+                targetDbId: profile.id,
+                targetDbName: profile.name,
+                docKind: kind,
+                docCount: matched.length,
+                totalAmount,
+                actorName: 'سیستم خودکار',
+                mode: rule.mode,
+                direction: 'push',
+                isAutomatic: true,
+                ruleId: rule.id,
+                ruleName: rule.name,
+                note: `اجرای خودکار قانون «${rule.name}»`,
+              });
+            }
+          } else if (kind === 'order') {
+            const existingIds = new Set(payload.orders.map((x) => x.id));
+            const matched = db.orders.filter((o) => !existingIds.has(o.id) && matchesCommon(o, o.total));
+            if (matched.length > 0) {
+              appendDocsToAuditPayload(profile, { orders: matched });
+              if (rule.mode === 'move') {
+                matched.forEach((m) => movedIdsByKind.order.set(m.id, profile.name));
+              }
+              ruleSynced += matched.length;
+              newLogs.push({
+                id: makeId('trf'),
+                transferredAt: nowIso,
+                targetDbId: profile.id,
+                targetDbName: profile.name,
+                docKind: kind,
+                docCount: matched.length,
+                totalAmount: matched.reduce((s, o) => s + o.total, 0),
+                actorName: 'سیستم خودکار',
+                mode: rule.mode,
+                direction: 'push',
+                isAutomatic: true,
+                ruleId: rule.id,
+                ruleName: rule.name,
+                note: `اجرای خودکار قانون «${rule.name}»`,
+              });
+            }
+          } else if (kind === 'treasury_voucher') {
+            const existingIds = new Set(payload.treasuryVouchers.map((x) => x.id));
+            const matched = db.treasuryVouchers.filter((v) => !existingIds.has(v.id) && matchesCommon(v, v.amount));
+            if (matched.length > 0) {
+              appendDocsToAuditPayload(profile, { treasuryVouchers: matched });
+              if (rule.mode === 'move') {
+                matched.forEach((m) => movedIdsByKind.treasury_voucher.set(m.id, profile.name));
+              }
+              ruleSynced += matched.length;
+              newLogs.push({
+                id: makeId('trf'),
+                transferredAt: nowIso,
+                targetDbId: profile.id,
+                targetDbName: profile.name,
+                docKind: kind,
+                docCount: matched.length,
+                totalAmount: matched.reduce((s, v) => s + v.amount, 0),
+                actorName: 'سیستم خودکار',
+                mode: rule.mode,
+                direction: 'push',
+                isAutomatic: true,
+                ruleId: rule.id,
+                ruleName: rule.name,
+                note: `اجرای خودکار قانون «${rule.name}»`,
+              });
+            }
+          } else if (kind === 'warehouse_doc') {
+            const existingIds = new Set(payload.warehouseDocs.map((x) => x.id));
+            const matched = db.warehouseDocs.filter((d) => !existingIds.has(d.id) && matchesCommon(d, d.totalValue));
+            if (matched.length > 0) {
+              appendDocsToAuditPayload(profile, { warehouseDocs: matched });
+              if (rule.mode === 'move') {
+                matched.forEach((m) => movedIdsByKind.warehouse_doc.set(m.id, profile.name));
+              }
+              ruleSynced += matched.length;
+              newLogs.push({
+                id: makeId('trf'),
+                transferredAt: nowIso,
+                targetDbId: profile.id,
+                targetDbName: profile.name,
+                docKind: kind,
+                docCount: matched.length,
+                totalAmount: matched.reduce((s, d) => s + d.totalValue, 0),
+                actorName: 'سیستم خودکار',
+                mode: rule.mode,
+                direction: 'push',
+                isAutomatic: true,
+                ruleId: rule.id,
+                ruleName: rule.name,
+                note: `اجرای خودکار قانون «${rule.name}»`,
+              });
+            }
+          } else if (kind === 'purchase_order') {
+            const existingIds = new Set(payload.purchaseOrders.map((x) => x.id));
+            const matched = db.purchaseOrders.filter((p) => !existingIds.has(p.id) && matchesCommon(p, p.totalAmount));
+            if (matched.length > 0) {
+              appendDocsToAuditPayload(profile, { purchaseOrders: matched });
+              if (rule.mode === 'move') {
+                matched.forEach((m) => movedIdsByKind.purchase_order.set(m.id, profile.name));
+              }
+              ruleSynced += matched.length;
+              newLogs.push({
+                id: makeId('trf'),
+                transferredAt: nowIso,
+                targetDbId: profile.id,
+                targetDbName: profile.name,
+                docKind: kind,
+                docCount: matched.length,
+                totalAmount: matched.reduce((s, p) => s + p.totalAmount, 0),
+                actorName: 'سیستم خودکار',
+                mode: rule.mode,
+                direction: 'push',
+                isAutomatic: true,
+                ruleId: rule.id,
+                ruleName: rule.name,
+                note: `اجرای خودکار قانون «${rule.name}»`,
+              });
+            }
+          } else if (kind === 'tax_invoice') {
+            const existingIds = new Set(payload.taxInvoices.map((x) => x.id));
+            const matched = db.taxInvoices.filter((t) => !existingIds.has(t.id) && matchesCommon(t, t.totalAmount));
+            if (matched.length > 0) {
+              appendDocsToAuditPayload(profile, { taxInvoices: matched });
+              if (rule.mode === 'move') {
+                matched.forEach((m) => movedIdsByKind.tax_invoice.set(m.id, profile.name));
+              }
+              ruleSynced += matched.length;
+              newLogs.push({
+                id: makeId('trf'),
+                transferredAt: nowIso,
+                targetDbId: profile.id,
+                targetDbName: profile.name,
+                docKind: kind,
+                docCount: matched.length,
+                totalAmount: matched.reduce((s, t) => s + t.totalAmount, 0),
+                actorName: 'سیستم خودکار',
+                mode: rule.mode,
+                direction: 'push',
+                isAutomatic: true,
+                ruleId: rule.id,
+                ruleName: rule.name,
+                note: `اجرای خودکار قانون «${rule.name}»`,
+              });
+            }
+          }
+        }
+
+        grandTotalSynced += ruleSynced;
+        ruleUpdates.set(rule.id, { lastRunAt: nowIso, delta: ruleSynced });
+      }
+
+      if (newLogs.length > 0 || !silent) {
+        setDb((prev) => {
+          const hideByMap = <T extends { id: string }>(arr: T[], map: Map<string, string>): T[] =>
+            map.size === 0
+              ? arr
+              : arr.map((item) => {
+                  const targetName = map.get(item.id);
+                  if (!targetName) return item;
+                  return {
+                    ...item,
+                    isHidden: true,
+                    hiddenReason: `انتقال سیستمی به ${targetName}`,
+                    hiddenBy: 'سیستم خودکار',
+                    hiddenAt: nowIso,
+                  } as T;
+                });
+
+          return {
+            ...prev,
+            journalEntries: hideByMap(prev.journalEntries, movedIdsByKind.journal_entry),
+            orders: hideByMap(prev.orders, movedIdsByKind.order),
+            treasuryVouchers: hideByMap(prev.treasuryVouchers, movedIdsByKind.treasury_voucher),
+            warehouseDocs: hideByMap(prev.warehouseDocs, movedIdsByKind.warehouse_doc),
+            purchaseOrders: hideByMap(prev.purchaseOrders, movedIdsByKind.purchase_order),
+            taxInvoices: hideByMap(prev.taxInvoices, movedIdsByKind.tax_invoice),
+            auditTransfers: [...newLogs, ...prev.auditTransfers],
+            auditSyncRules: prev.auditSyncRules.map((r) => {
+              const upd = ruleUpdates.get(r.id);
+              if (!upd) return r;
+              return {
+                ...r,
+                lastRunAt: upd.lastRunAt,
+                lastSyncedCount: (r.lastSyncedCount || 0) + upd.delta,
+              };
+            }),
+          };
+        });
+      }
+
+      if (!silent) {
+        if (grandTotalSynced > 0) {
+          notify(`همگام‌سازی سیستمی انجام شد: ${grandTotalSynced} سند جدید منتقل شد.`);
+        } else {
+          notify('همه اسناد مطابق قوانین سیستمی قبلاً همگام‌سازی شده‌اند.', 'info');
+        }
+      }
+      return grandTotalSynced;
+    },
+    [db, notify]
+  );
+
+  const pullDocumentsFromAuditDb = useCallback(
+    (input: {
+      sourceDbId: string;
+      kind: WorkbenchDocKind;
+      ids?: string[];
+      mode: 'copy' | 'move';
+      unhideInPrimary?: boolean;
+      note?: string;
+    }): number => {
+      const profile = db.auditDatabases.find((a) => a.id === input.sourceDbId);
+      if (!profile) {
+        notify('بانک مبدأ یافت نشد.', 'warning');
+        return 0;
+      }
+      const payload = loadAuditPayload(profile);
+      const filterSet = input.ids && input.ids.length > 0 ? new Set(input.ids) : null;
+      const shouldTake = (id: string) => (filterSet ? filterSet.has(id) : true);
+      const unhide = input.unhideInPrimary !== false;
+
+      let count = 0;
+      let totalAmount = 0;
+      const takenIds = new Set<string>();
+      const nowIso = new Date().toISOString();
+
+      setDb((prev) => {
+        const mergeInto = <T extends { id: string; isHidden?: boolean; hiddenReason?: string; hiddenBy?: string; hiddenAt?: string }>(
+          primary: T[],
+          incoming: T[],
+          getAmount: (item: T) => number
+        ): T[] => {
+          const filtered = incoming.filter((x) => shouldTake(x.id));
+          if (filtered.length === 0) return primary;
+          const existingMap = new Map(primary.map((x) => [x.id, x]));
+          const next = [...primary];
+          for (const rec of filtered) {
+            takenIds.add(rec.id);
+            totalAmount += getAmount(rec);
+            count += 1;
+            const restored = unhide
+              ? ({ ...rec, isHidden: false, hiddenReason: undefined, hiddenBy: undefined, hiddenAt: undefined } as T)
+              : rec;
+            if (existingMap.has(rec.id)) {
+              const idx = next.findIndex((p) => p.id === rec.id);
+              if (idx >= 0) next[idx] = restored;
+            } else {
+              next.unshift(restored);
+            }
+          }
+          return next;
+        };
+
+        const journalEntries =
+          input.kind === 'journal_entry'
+            ? mergeInto(prev.journalEntries, payload.journalEntries, (j) => j.lines.reduce((s, l) => s + l.debit, 0))
+            : prev.journalEntries;
+        const orders =
+          input.kind === 'order' ? mergeInto(prev.orders, payload.orders, (o) => o.total) : prev.orders;
+        const treasuryVouchers =
+          input.kind === 'treasury_voucher'
+            ? mergeInto(prev.treasuryVouchers, payload.treasuryVouchers, (v) => v.amount)
+            : prev.treasuryVouchers;
+        const warehouseDocs =
+          input.kind === 'warehouse_doc'
+            ? mergeInto(prev.warehouseDocs, payload.warehouseDocs, (d) => d.totalValue)
+            : prev.warehouseDocs;
+        const purchaseOrders =
+          input.kind === 'purchase_order'
+            ? mergeInto(prev.purchaseOrders, payload.purchaseOrders, (p) => p.totalAmount)
+            : prev.purchaseOrders;
+        const taxInvoices =
+          input.kind === 'tax_invoice'
+            ? mergeInto(prev.taxInvoices, payload.taxInvoices, (t) => t.totalAmount)
+            : prev.taxInvoices;
+
+        if (count === 0) return prev;
+
+        if (input.mode === 'move') {
+          removeDocsFromAuditPayload(profile, input.kind, takenIds);
+        }
+
+        const log: AuditTransferRecord = {
+          id: makeId('trf'),
+          transferredAt: nowIso,
+          targetDbId: profile.id,
+          targetDbName: profile.name,
+          docKind: input.kind,
+          docCount: count,
+          totalAmount,
+          actorName: activeUser.fullName,
+          mode: input.mode,
+          direction: 'pull',
+          isAutomatic: false,
+          note: input.note || `بازیابی معکوس از «${profile.name}» به دیتابیس اصلی`,
+        };
+
+        return {
+          ...prev,
+          journalEntries,
+          orders,
+          treasuryVouchers,
+          warehouseDocs,
+          purchaseOrders,
+          taxInvoices,
+          auditTransfers: [log, ...prev.auditTransfers],
+        };
+      });
+
+      if (count > 0) {
+        notify(`${count} سند به صورت سیستمی از «${profile.name}» به بانک اصلی بازیابی شد.`);
+      } else {
+        notify('سندی برای بازیابی یافت نشد.', 'info');
+      }
+      return count;
+    },
+    [db.auditDatabases, activeUser.fullName, notify]
+  );
+
+  // Automatic real-time systemic database-to-database synchronization
+  const syncSignature = useMemo(() => {
+    const hiddenSum =
+      db.journalEntries.filter((x) => x.isHidden).length +
+      db.orders.filter((x) => x.isHidden).length +
+      db.treasuryVouchers.filter((x) => x.isHidden).length +
+      db.warehouseDocs.filter((x) => x.isHidden).length +
+      db.purchaseOrders.filter((x) => x.isHidden).length +
+      db.taxInvoices.filter((x) => x.isHidden).length;
+    const activeAutoRules = db.auditSyncRules
+      .filter((r) => r.active && r.autoOnCreate)
+      .map((r) => `${r.id}:${r.mode}:${r.scope}:${r.targetDbId}:${r.docKinds.join(',')}`)
+      .join('|');
+    return `${db.journalEntries.length}-${db.orders.length}-${db.treasuryVouchers.length}-${db.warehouseDocs.length}-${db.purchaseOrders.length}-${db.taxInvoices.length}-${hiddenSum}-${activeAutoRules}`;
+  }, [
+    db.journalEntries,
+    db.orders,
+    db.treasuryVouchers,
+    db.warehouseDocs,
+    db.purchaseOrders,
+    db.taxInvoices,
+    db.auditSyncRules,
+  ]);
+
+  const lastSyncSigRef = useRef<string>('');
+  useEffect(() => {
+    if (syncSignature === lastSyncSigRef.current) return;
+    lastSyncSigRef.current = syncSignature;
+    const hasAuto = db.auditSyncRules.some((r) => r.active && r.autoOnCreate);
+    if (!hasAuto) return;
+    const timer = window.setTimeout(() => {
+      runAuditSyncRules(undefined, true);
+    }, 120);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncSignature]);
+
+  // Preset Food Notes CRUD
+  const addPresetFoodNote = useCallback(
+    (noteText: string) => {
+      const cleaned = noteText.trim();
+      if (!cleaned) return;
+      setDb((prev) => {
+        if (prev.presetFoodNotes.includes(cleaned)) return prev;
+        return { ...prev, presetFoodNotes: [...prev.presetFoodNotes, cleaned] };
+      });
+      notify('شرح تکراری جدید به لیست غذاها افزوده شد.');
+    },
+    [notify]
+  );
+
+  const deletePresetFoodNote = useCallback(
+    (noteText: string) => {
+      setDb((prev) => ({
+        ...prev,
+        presetFoodNotes: prev.presetFoodNotes.filter((n) => n !== noteText),
+      }));
+      notify('شرح تکراری حذف شد.', 'info');
+    },
+    [notify]
+  );
+
+  // Returns & Amendments (Sales Return, Purchase Return, Warehouse Amendment, Moadian Tax Amendment)
+  const createSalesReturn = useCallback(
+    (input: {
+      orderId: string;
+      reason: string;
+      lines: { menuItemId: string; name: string; quantity: number; unitPrice: number }[];
+    }): ReturnDocument | undefined => {
+      const validLines = input.lines.filter((l) => l.quantity > 0);
+      if (!validLines.length) {
+        notify('حداقل یک قلم برای برگشت از فروش انتخاب کنید.', 'warning');
+        return undefined;
+      }
+      let createdDoc: ReturnDocument | undefined;
+      setDb((prev) => {
+        const order = prev.orders.find((o) => o.id === input.orderId);
+        if (!order) return prev;
+        const createdAt = new Date().toISOString();
+        const actor = prev.users.find((u) => u.id === prev.activeUserId);
+        const actorName = actor?.fullName || prev.settings.operatorName;
+        const returnLines: ReturnLineItem[] = validLines.map((l) => ({
+          itemId: l.menuItemId,
+          name: l.name,
+          quantity: l.quantity,
+          unitPrice: l.unitPrice,
+          total: l.quantity * l.unitPrice,
+        }));
+        const subtotal = returnLines.reduce((s, l) => s + l.total, 0);
+        const taxAmount = Math.round((subtotal * prev.settings.taxPercent) / 100);
+        const totalAmount = subtotal + taxAmount;
+        const retId = makeId('ret');
+        const returnNumber = `SR-${301 + prev.returns.length}`;
+        const accMap = new Map(prev.accounts.map((a) => [a.code, a.name]));
+        const nextJeSeq =
+          prev.journalEntries.reduce((max, e) => {
+            const n = parseInt(e.entryNumber, 10);
+            return Number.isFinite(n) && n > max ? n : max;
+          }, 0) + 1;
+        const jeId = makeId('je');
+        const cashCode = order.paymentMethod === 'cash' ? '101' : '102';
+        const je: JournalEntry = {
+          id: jeId,
+          entryNumber: String(nextJeSeq),
+          date: todayIsoDate(),
+          createdAt,
+          description: `برگشت از فروش ${returnNumber} بابت سفارش #${order.orderNumber} — ${input.reason}`,
+          source: 'sales_return',
+          reference: returnNumber,
+          createdBy: actorName,
+          branchId: order.branchId,
+          isReturn: true,
+          syncStatus: 'queued_offline',
+          lines: [
+            { accountCode: '498', accountName: accMap.get('498') || 'برگشت از فروش', debit: subtotal, credit: 0 },
+            ...(taxAmount > 0
+              ? [{ accountCode: '202', accountName: accMap.get('202') || 'مالیات بر ارزش افزوده پرداختنی', debit: taxAmount, credit: 0 }]
+              : []),
+            { accountCode: cashCode, accountName: accMap.get(cashCode) || 'بانک و صندوق', debit: 0, credit: totalAmount },
+          ],
+        };
+
+        // Restock ingredients from recipe BOM for returned items
+        const menuMap = new Map(prev.menuItems.map((m) => [m.id, m]));
+        const restoreMap = new Map<string, number>();
+        for (const l of validLines) {
+          const mi = menuMap.get(l.menuItemId);
+          if (!mi?.recipe?.length) continue;
+          for (const rec of mi.recipe) {
+            restoreMap.set(rec.ingredientId, (restoreMap.get(rec.ingredientId) || 0) + rec.quantity * l.quantity);
+          }
+        }
+        const newMovements: StockMovement[] = [];
+        const ingredients = prev.ingredients.map((ing) => {
+          const addQty = restoreMap.get(ing.id);
+          if (!addQty) return ing;
+          newMovements.push({
+            id: makeId('mv'),
+            createdAt,
+            ingredientId: ing.id,
+            ingredientName: ing.name,
+            type: 'adjustment',
+            quantityChange: Number(addQty.toFixed(2)),
+            unit: ing.unit,
+            unitCost: ing.unitCost,
+            reference: returnNumber,
+            note: `بازگشت به موجودی بابت برگشت از فروش ${returnNumber}`,
+          });
+          return { ...ing, stock: Number((ing.stock + addQty).toFixed(2)) };
+        });
+
+        // Corrective Tax Invoice (credit note)
+        const txId = makeId('tx');
+        const memId = prev.settings.taxProfile?.fiscalMemoryId || 'A48M92';
+        const txInv: TaxInvoice = {
+          id: txId,
+          taxId: generateTaxId(memId, 9000 + prev.taxInvoices.length),
+          invoiceSerial: returnNumber,
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          date: todayIsoDate(),
+          createdAt,
+          pattern: order.customerPhone ? 'type_1' : 'type_2',
+          buyerName: order.customerName || 'مصرف‌کننده نهایی',
+          subtotal: -subtotal,
+          discount: 0,
+          taxableAmount: -subtotal,
+          vatRate: prev.settings.taxPercent,
+          vatAmount: -taxAmount,
+          municipalRate: 0,
+          municipalAmount: 0,
+          serviceCharge: 0,
+          totalAmount: -totalAmount,
+          status: 'draft',
+          notes: `صورتحساب ابطالی/برگشت از فروش بابت سفارش #${order.orderNumber} — ${input.reason}`,
+          branchId: order.branchId,
+          isReturn: true,
+          syncStatus: 'queued_offline',
+        };
+
+        createdDoc = {
+          id: retId,
+          returnNumber,
+          type: 'sales_return',
+          date: todayIsoDate(),
+          createdAt,
+          originalDocId: order.id,
+          originalDocNumber: `#${order.orderNumber}`,
+          partyName: order.customerName || 'مشتری حضوری',
+          reason: input.reason,
+          lines: returnLines,
+          subtotal,
+          taxAmount,
+          totalAmount,
+          journalEntryId: jeId,
+          taxInvoiceId: txId,
+          branchId: order.branchId,
+          createdBy: actorName,
+          syncStatus: 'queued_offline',
+        };
+
+        return {
+          ...prev,
+          returns: [createdDoc, ...prev.returns],
+          journalEntries: [je, ...prev.journalEntries],
+          taxInvoices: [txInv, ...prev.taxInvoices],
+          ingredients,
+          stockMovements: [...newMovements, ...prev.stockMovements],
+        };
+      });
+      if (createdDoc) {
+        enqueueSqlOperation({
+          kind: 'sales_return',
+          docId: createdDoc.id,
+          docNumber: createdDoc.returnNumber,
+          amount: createdDoc.totalAmount,
+          summary: `برگشت از فروش ${createdDoc.returnNumber} (${createdDoc.originalDocNumber})`,
+          branchId: createdDoc.branchId,
+        });
+        notify(`سند برگشت از فروش ${createdDoc.returnNumber} با قید معکوس حسابداری و اصلاحیه مالیاتی صادر شد.`);
+      }
+      return createdDoc;
+    },
+    [enqueueSqlOperation, notify]
+  );
+
+  const createPurchaseReturn = useCallback(
+    (input: {
+      poId: string;
+      reason: string;
+      lines: { ingredientId: string; name: string; unit: string; quantity: number; unitCost: number }[];
+    }): ReturnDocument | undefined => {
+      const validLines = input.lines.filter((l) => l.quantity > 0);
+      if (!validLines.length) {
+        notify('حداقل یک کالا برای برگشت از خرید انتخاب کنید.', 'warning');
+        return undefined;
+      }
+      let createdDoc: ReturnDocument | undefined;
+      setDb((prev) => {
+        const po = prev.purchaseOrders.find((p) => p.id === input.poId);
+        if (!po) return prev;
+        const createdAt = new Date().toISOString();
+        const actor = prev.users.find((u) => u.id === prev.activeUserId);
+        const actorName = actor?.fullName || prev.settings.operatorName;
+        const returnLines: ReturnLineItem[] = validLines.map((l) => ({
+          itemId: l.ingredientId,
+          name: l.name,
+          unit: l.unit,
+          quantity: l.quantity,
+          unitPrice: l.unitCost,
+          total: l.quantity * l.unitCost,
+        }));
+        const subtotal = returnLines.reduce((s, l) => s + l.total, 0);
+        const taxAmount = po.includeVat ? Math.round((subtotal * prev.settings.taxPercent) / 100) : 0;
+        const totalAmount = subtotal + taxAmount;
+        const retId = makeId('ret');
+        const returnNumber = `PR-${401 + prev.returns.length}`;
+        const wdId = makeId('wd');
+        const wdNumber = `WDR-${401 + prev.warehouseDocs.length}`;
+
+        const wdLines: WarehouseDocLine[] = validLines.map((l) => ({
+          ingredientId: l.ingredientId,
+          ingredientName: l.name,
+          quantity: l.quantity,
+          unit: l.unit,
+          unitCost: l.unitCost,
+          totalCost: l.quantity * l.unitCost,
+        }));
+
+        const wd: WarehouseDocument = {
+          id: wdId,
+          docNumber: wdNumber,
+          date: todayIsoDate(),
+          createdAt,
+          type: 'issue',
+          branchId: po.branchId,
+          warehouseId: po.warehouseId,
+          supplierName: po.supplierName,
+          reason: `حواله برگشت از خرید بابت ${po.poNumber} — ${input.reason}`,
+          lines: wdLines,
+          totalValue: subtotal,
+          operator: actorName,
+          isReturn: true,
+          syncStatus: 'queued_offline',
+        };
+
+        const deductMap = new Map<string, number>();
+        const newMovements: StockMovement[] = validLines.map((l) => {
+          deductMap.set(l.ingredientId, (deductMap.get(l.ingredientId) || 0) + l.quantity);
+          return {
+            id: makeId('mv'),
+            createdAt,
+            ingredientId: l.ingredientId,
+            ingredientName: l.name,
+            type: 'adjustment',
+            quantityChange: -l.quantity,
+            unit: l.unit,
+            unitCost: l.unitCost,
+            reference: returnNumber,
+            note: `خروج انبار بابت برگشت از خرید ${returnNumber}`,
+          };
+        });
+        const ingredients = prev.ingredients.map((i) => {
+          const d = deductMap.get(i.id);
+          return d ? { ...i, stock: Math.max(0, Number((i.stock - d).toFixed(2))) } : i;
+        });
+
+        const accMap = new Map(prev.accounts.map((a) => [a.code, a.name]));
+        const nextJeSeq =
+          prev.journalEntries.reduce((max, e) => {
+            const n = parseInt(e.entryNumber, 10);
+            return Number.isFinite(n) && n > max ? n : max;
+          }, 0) + 1;
+        const jeId = makeId('je');
+        const je: JournalEntry = {
+          id: jeId,
+          entryNumber: String(nextJeSeq),
+          date: todayIsoDate(),
+          createdAt,
+          description: `برگشت از خرید ${returnNumber} به ${po.supplierName} (${po.poNumber})`,
+          source: 'purchase_return',
+          reference: returnNumber,
+          createdBy: actorName,
+          branchId: po.branchId,
+          isReturn: true,
+          syncStatus: 'queued_offline',
+          lines: [
+            {
+              accountCode: po.paymentAccountCode || '201',
+              accountName: accMap.get(po.paymentAccountCode || '201') || 'حساب‌های پرداختنی تأمین‌کنندگان',
+              debit: totalAmount,
+              credit: 0,
+            },
+            {
+              accountCode: '103',
+              accountName: accMap.get('103') || 'موجودی انبار مواد اولیه',
+              debit: 0,
+              credit: subtotal,
+            },
+            ...(taxAmount > 0
+              ? [{ accountCode: '202', accountName: accMap.get('202') || 'مالیات بر ارزش افزوده', debit: 0, credit: taxAmount }]
+              : []),
+          ],
+        };
+
+        createdDoc = {
+          id: retId,
+          returnNumber,
+          type: 'purchase_return',
+          date: todayIsoDate(),
+          createdAt,
+          originalDocId: po.id,
+          originalDocNumber: po.poNumber,
+          partyName: po.supplierName,
+          reason: input.reason,
+          lines: returnLines,
+          subtotal,
+          taxAmount,
+          totalAmount,
+          journalEntryId: jeId,
+          warehouseDocId: wdId,
+          branchId: po.branchId,
+          createdBy: actorName,
+          syncStatus: 'queued_offline',
+        };
+
+        return {
+          ...prev,
+          returns: [createdDoc, ...prev.returns],
+          warehouseDocs: [wd, ...prev.warehouseDocs],
+          journalEntries: [je, ...prev.journalEntries],
+          ingredients,
+          stockMovements: [...newMovements, ...prev.stockMovements],
+        };
+      });
+      if (createdDoc) {
+        enqueueSqlOperation({
+          kind: 'purchase_return',
+          docId: createdDoc.id,
+          docNumber: createdDoc.returnNumber,
+          amount: createdDoc.totalAmount,
+          summary: `برگشت از خرید ${createdDoc.returnNumber} (${createdDoc.originalDocNumber})`,
+          branchId: createdDoc.branchId,
+        });
+        notify(`سند برگشت از خرید ${createdDoc.returnNumber} و حواله خروج انبار صادر شد.`);
+      }
+      return createdDoc;
+    },
+    [enqueueSqlOperation, notify]
+  );
+
+  const createWarehouseAmendment = useCallback(
+    (input: { originalDocId: string; reason: string; lines: WarehouseDocLine[] }) => {
+      let amendMeta: { id: string; docNumber: string; diffAbs: number; branchId: string } | null = null;
+      setDb((prev) => {
+        const orig = prev.warehouseDocs.find((d) => d.id === input.originalDocId);
+        if (!orig) return prev;
+        const createdAt = new Date().toISOString();
+        const actor = prev.users.find((u) => u.id === prev.activeUserId);
+        const actorName = actor?.fullName || prev.settings.operatorName;
+        const newTotal = input.lines.reduce((s, l) => s + l.totalCost, 0);
+        const diff = newTotal - orig.totalValue;
+        const amendId = makeId('wd');
+        const amendNumber = `${orig.docNumber}-AM`;
+
+        const amendDoc: WarehouseDocument = {
+          id: amendId,
+          docNumber: amendNumber,
+          date: todayIsoDate(),
+          createdAt,
+          type: orig.type,
+          branchId: orig.branchId,
+          warehouseId: orig.warehouseId,
+          targetWarehouseId: orig.targetWarehouseId,
+          supplierName: orig.supplierName,
+          reason: `اصلاحیه سند ${orig.docNumber}: ${input.reason}`,
+          lines: input.lines,
+          totalValue: newTotal,
+          operator: actorName,
+          isAmendmentOfId: orig.id,
+          syncStatus: 'queued_offline',
+        };
+
+        // Adjust stock for qty deltas relative to original doc
+        const oldQtyMap = new Map(orig.lines.map((l) => [l.ingredientId, l.quantity]));
+        const sign = orig.type === 'receipt' ? 1 : orig.type === 'transfer' ? 0 : -1;
+        const deltaMap = new Map<string, number>();
+        const newMovements: StockMovement[] = [];
+        for (const nl of input.lines) {
+          const oldQ = oldQtyMap.get(nl.ingredientId) || 0;
+          const qDiff = (nl.quantity - oldQ) * sign;
+          if (qDiff !== 0) {
+            deltaMap.set(nl.ingredientId, (deltaMap.get(nl.ingredientId) || 0) + qDiff);
+            newMovements.push({
+              id: makeId('mv'),
+              createdAt,
+              ingredientId: nl.ingredientId,
+              ingredientName: nl.ingredientName,
+              type: 'adjustment',
+              quantityChange: qDiff,
+              unit: nl.unit,
+              unitCost: nl.unitCost,
+              reference: amendNumber,
+              note: `اصلاحیه حواله/رسید ${orig.docNumber}`,
+            });
+          }
+        }
+        const ingredients = prev.ingredients.map((i) => {
+          const d = deltaMap.get(i.id);
+          return d ? { ...i, stock: Math.max(0, Number((i.stock + d).toFixed(2))) } : i;
+        });
+
+        amendMeta = { id: amendId, docNumber: amendNumber, diffAbs: Math.abs(diff), branchId: orig.branchId };
+        return {
+          ...prev,
+          warehouseDocs: [amendDoc, ...prev.warehouseDocs],
+          ingredients,
+          stockMovements: [...newMovements, ...prev.stockMovements],
+        };
+      });
+      if (amendMeta) {
+        const m = amendMeta as { id: string; docNumber: string; diffAbs: number; branchId: string };
+        enqueueSqlOperation({
+          kind: 'voucher_amendment',
+          docId: m.id,
+          docNumber: m.docNumber,
+          amount: m.diffAbs,
+          summary: `اصلاحیه سند انبار ${m.docNumber}`,
+          branchId: m.branchId,
+        });
+        notify(`حواله اصلاحی ${m.docNumber} صادر و موجودی انبار تطبیق داده شد.`);
+      }
+    },
+    [enqueueSqlOperation, notify]
+  );
+
+  const createTaxAmendmentInvoice = useCallback(
+    (input: {
+      originalInvoiceId: string;
+      reason: string;
+      newSubtotal: number;
+      newDiscount: number;
+      newServiceCharge?: number;
+    }): TaxInvoice | undefined => {
+      let created: TaxInvoice | undefined;
+      setDb((prev) => {
+        const orig = prev.taxInvoices.find((t) => t.id === input.originalInvoiceId);
+        if (!orig) return prev;
+        const createdAt = new Date().toISOString();
+        const memId = prev.settings.taxProfile?.fiscalMemoryId || 'A48M92';
+        const serviceCharge = input.newServiceCharge ?? orig.serviceCharge;
+        const taxableAmount = Math.max(0, input.newSubtotal - input.newDiscount);
+        const vatAmount = Math.round((taxableAmount * orig.vatRate) / 100);
+        const municipalAmount = Math.round((taxableAmount * orig.municipalRate) / 100);
+        const totalAmount = taxableAmount + vatAmount + municipalAmount + serviceCharge;
+
+        created = {
+          id: makeId('tx'),
+          taxId: generateTaxId(memId, 9500 + prev.taxInvoices.length),
+          invoiceSerial: `${orig.invoiceSerial}-AM`,
+          orderId: orig.orderId,
+          orderNumber: orig.orderNumber,
+          date: todayIsoDate(),
+          createdAt,
+          pattern: orig.pattern,
+          buyerName: orig.buyerName,
+          buyerNationalId: orig.buyerNationalId,
+          buyerEconomicCode: orig.buyerEconomicCode,
+          subtotal: input.newSubtotal,
+          discount: input.newDiscount,
+          taxableAmount,
+          vatRate: orig.vatRate,
+          vatAmount,
+          municipalRate: orig.municipalRate,
+          municipalAmount,
+          serviceCharge,
+          totalAmount,
+          status: 'draft',
+          notes: `صورتحساب اصلاحی مودیان بابت ${orig.invoiceSerial} — ${input.reason}`,
+          branchId: orig.branchId,
+          isAmendmentOfId: orig.id,
+          syncStatus: 'queued_offline',
+        };
+        return {
+          ...prev,
+          taxInvoices: [created, ...prev.taxInvoices.map((t) => (t.id === orig.id ? { ...t, status: 'cancelled' as const } : t))],
+        };
+      });
+      if (created) {
+        enqueueSqlOperation({
+          kind: 'tax_amendment',
+          docId: created.id,
+          docNumber: created.invoiceSerial,
+          amount: created.totalAmount,
+          summary: `اصلاحیه صورتحساب مالیاتی ${created.invoiceSerial}`,
+          branchId: created.branchId,
+        });
+        notify(`صورتحساب اصلاحی مودیان ${created.invoiceSerial} صادر و آماده ارسال شد.`);
+      }
+      return created;
+    },
+    [enqueueSqlOperation, notify]
+  );
+
   const value = useMemo<RestaurantContextValue>(
     () => ({
       db,
       activeUser,
+      authSession,
+      isAuthenticated: Boolean(authSession),
+      authReady,
       toasts,
       dismissToast,
       notify,
@@ -3483,6 +6202,7 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       placeOrder,
       updateOrderStatus,
       settleTable,
+      settleTableWithCharges,
       markOrderPaid,
       amendOrder,
       updateTicketStatus,
@@ -3508,7 +6228,11 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       updateReservationStatus,
       seatReservationToTable,
       addAccount,
+      updateAccount,
+      deleteAccount,
       addJournalEntry,
+      updateJournalEntry,
+      deleteJournalEntry,
       updateTaxInvoiceStatus,
       addTaxPurchase,
       addWaiter,
@@ -3533,8 +6257,13 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       createTreasuryVoucher,
       queueBaleInvoiceForOrder,
       updateBaleMessageStatus,
+      loginWithPassword,
+      loginWithPin,
+      registerUserAndLogin,
+      logout,
       switchActiveUser,
       upsertUser,
+      saveUserWithPassword,
       deleteUser,
       requestOrderVoid,
       reviewVoidRequest,
@@ -3545,14 +6274,54 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       assignOrderCourier,
       updateOrderCourierStatus,
       settleCourier,
+      activeBranchId,
+      setActiveBranchId,
+      upsertCheque,
+      updateChequeStatus,
+      deleteCheque,
+      transferBetweenTreasuryAccounts,
+      setDocumentsHidden,
+      updateWarehouseDocMeta,
+      updateTreasuryVoucherMeta,
+      upsertPrintTemplate,
+      duplicatePrintTemplate,
+      setDefaultPrintTemplate,
+      deletePrintTemplate,
+      createAuditDatabase,
+      deleteAuditDatabase,
+      transferDocumentsToAuditDb,
+      upsertAuditSyncRule,
+      toggleAuditSyncRule,
+      deleteAuditSyncRule,
+      runAuditSyncRules,
+      pullDocumentsFromAuditDb,
+      addPresetFoodNote,
+      deletePresetFoodNote,
+      createSalesReturn,
+      createPurchaseReturn,
+      createWarehouseAmendment,
+      createTaxAmendmentInvoice,
+      syncQueue,
+      isOnline,
+      simulatedOffline,
+      setSimulatedOffline,
+      serverSyncStatus,
+      flushSyncQueue,
+      enqueueSqlOperation,
+      isDocDeleteLocked,
+      getDocSyncInfo,
       updateSettings,
       exportBackupJson,
       importBackupJson,
       resetDemoData,
+      applyTestBotMutation,
+      cleanupTestBotRecords,
     }),
     [
       db,
       activeUser,
+      authSession,
+      authReady,
       toasts,
       dismissToast,
       notify,
@@ -3562,6 +6331,7 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       placeOrder,
       updateOrderStatus,
       settleTable,
+      settleTableWithCharges,
       markOrderPaid,
       amendOrder,
       updateTicketStatus,
@@ -3587,7 +6357,11 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       updateReservationStatus,
       seatReservationToTable,
       addAccount,
+      updateAccount,
+      deleteAccount,
       addJournalEntry,
+      updateJournalEntry,
+      deleteJournalEntry,
       updateTaxInvoiceStatus,
       addTaxPurchase,
       addWaiter,
@@ -3612,8 +6386,13 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       createTreasuryVoucher,
       queueBaleInvoiceForOrder,
       updateBaleMessageStatus,
+      loginWithPassword,
+      loginWithPin,
+      registerUserAndLogin,
+      logout,
       switchActiveUser,
       upsertUser,
+      saveUserWithPassword,
       deleteUser,
       requestOrderVoid,
       reviewVoidRequest,
@@ -3624,10 +6403,46 @@ export function RestaurantProvider({ children }: { children: React.ReactNode }) 
       assignOrderCourier,
       updateOrderCourierStatus,
       settleCourier,
+      activeBranchId,
+      upsertCheque,
+      updateChequeStatus,
+      deleteCheque,
+      transferBetweenTreasuryAccounts,
+      setDocumentsHidden,
+      updateWarehouseDocMeta,
+      updateTreasuryVoucherMeta,
+      upsertPrintTemplate,
+      duplicatePrintTemplate,
+      setDefaultPrintTemplate,
+      deletePrintTemplate,
+      createAuditDatabase,
+      deleteAuditDatabase,
+      transferDocumentsToAuditDb,
+      upsertAuditSyncRule,
+      toggleAuditSyncRule,
+      deleteAuditSyncRule,
+      runAuditSyncRules,
+      pullDocumentsFromAuditDb,
+      addPresetFoodNote,
+      deletePresetFoodNote,
+      createSalesReturn,
+      createPurchaseReturn,
+      createWarehouseAmendment,
+      createTaxAmendmentInvoice,
+      syncQueue,
+      isOnline,
+      simulatedOffline,
+      serverSyncStatus,
+      flushSyncQueue,
+      enqueueSqlOperation,
+      isDocDeleteLocked,
+      getDocSyncInfo,
       updateSettings,
       exportBackupJson,
       importBackupJson,
       resetDemoData,
+      applyTestBotMutation,
+      cleanupTestBotRecords,
     ]
   );
 

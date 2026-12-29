@@ -10,12 +10,22 @@ export type AppView =
   | 'procurement'
   | 'stocktake'
   | 'accounting'
+  | 'treasury'
+  | 'workbench'
+  | 'returns'
+  | 'audit_db'
   | 'tax'
+  | 'reports'
+  | 'templates'
+  | 'ai_advisor'
   | 'crm'
   | 'reservations'
   | 'dispatch'
   | 'users'
   | 'database'
+  | 'sync_center'
+  | 'updates'
+  | 'test_bot'
   | 'settings';
 
 export type OrderType = 'dine_in' | 'takeaway' | 'delivery';
@@ -207,10 +217,27 @@ export interface Order {
   paymentStatus?: OrderPaymentStatus;
   courierSettled?: boolean;
   courierSettlementId?: string;
+  pickedUpAt?: string;
+  deliveredAt?: string;
+  estimatedDeliveryTime?: string;
+  settledAt?: string;
+  tableSeatedAt?: string;
+  overtimeMinutes?: number;
+  overtimeFee?: number;
+  liveMusicGuests?: number;
+  liveMusicFee?: number;
+  serviceChargeOverridePercent?: number;
+  sqlDocNumber?: string;
+  syncStatus?: SqlSyncStatus;
   revisionNumber?: number;
   lastAmendedAt?: string;
   lastAmendedBy?: string;
   statusHistory?: OrderStatusHistoryEntry[];
+  branchId?: string;
+  isHidden?: boolean;
+  hiddenReason?: string;
+  hiddenBy?: string;
+  hiddenAt?: string;
 }
 
 export type TicketStatus = 'queued' | 'printing' | 'printed' | 'preparing' | 'ready' | 'served';
@@ -294,6 +321,7 @@ export interface DiningTable {
   status: TableStatus;
   currentOrderId?: string;
   currentReservationId?: string;
+  occupiedAt?: string;
 }
 
 export type ReservationStatus = 'pending' | 'confirmed' | 'seated' | 'cancelled' | 'no_show';
@@ -315,14 +343,17 @@ export interface Reservation {
 }
 
 export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
+export type AccountLevel = 'group' | 'general' | 'subsidiary' | 'detail';
 
 export interface Account {
   code: string;
   name: string;
   type: AccountType;
+  level?: AccountLevel;
   parentCode?: string;
   description?: string;
   isSystem?: boolean;
+  active?: boolean;
 }
 
 export interface JournalLine {
@@ -344,7 +375,12 @@ export type JournalEntrySource =
   | 'tax_payment'
   | 'waste'
   | 'void_reversal'
-  | 'courier_settlement';
+  | 'courier_settlement'
+  | 'sales_return'
+  | 'purchase_return'
+  | 'table_overtime'
+  | 'live_music'
+  | 'amendment';
 
 export interface JournalEntry {
   id: string;
@@ -356,6 +392,15 @@ export interface JournalEntry {
   reference?: string;
   lines: JournalLine[];
   createdBy: string;
+  branchId?: string;
+  sqlDocNumber?: string;
+  syncStatus?: SqlSyncStatus;
+  isAmendmentOfId?: string;
+  isReturn?: boolean;
+  isHidden?: boolean;
+  hiddenReason?: string;
+  hiddenBy?: string;
+  hiddenAt?: string;
 }
 
 export type TaxInvoicePattern = 'type_1' | 'type_2';
@@ -384,6 +429,15 @@ export interface TaxInvoice {
   totalAmount: number;
   status: TaxInvoiceStatus;
   notes?: string;
+  branchId?: string;
+  sqlDocNumber?: string;
+  syncStatus?: SqlSyncStatus;
+  isAmendmentOfId?: string;
+  isReturn?: boolean;
+  isHidden?: boolean;
+  hiddenReason?: string;
+  hiddenBy?: string;
+  hiddenAt?: string;
 }
 
 export interface TaxPurchase {
@@ -428,6 +482,20 @@ export interface DisplayModeSettings {
   kiosk: KioskDisplayMode;
 }
 
+export interface TableOccupancySettings {
+  enabled: boolean;
+  freeMinutes: number;
+  extraBlockMinutes: number;
+  extraFeePerBlock: number;
+}
+
+export interface LiveMusicSettings {
+  enabled: boolean;
+  title: string;
+  feePerPerson: number;
+  applyDefaultInDineIn: boolean;
+}
+
 export interface RestaurantSettings {
   name: string;
   branch: string;
@@ -447,6 +515,8 @@ export interface RestaurantSettings {
   baleAutoSend: boolean;
   baleMessageTemplate: string;
   displayModes: DisplayModeSettings;
+  tableOccupancySettings?: TableOccupancySettings;
+  liveMusicSettings?: LiveMusicSettings;
 }
 
 export interface Branch {
@@ -531,6 +601,14 @@ export interface WarehouseDocument {
   totalValue: number;
   operator: string;
   note?: string;
+  sqlDocNumber?: string;
+  syncStatus?: SqlSyncStatus;
+  isAmendmentOfId?: string;
+  isReturn?: boolean;
+  isHidden?: boolean;
+  hiddenReason?: string;
+  hiddenBy?: string;
+  hiddenAt?: string;
 }
 
 export interface StocktakeLine {
@@ -579,6 +657,13 @@ export interface PurchaseOrder {
   totalAmount: number;
   receivedAt?: string;
   note?: string;
+  sqlDocNumber?: string;
+  syncStatus?: SqlSyncStatus;
+  isReturn?: boolean;
+  isHidden?: boolean;
+  hiddenReason?: string;
+  hiddenBy?: string;
+  hiddenAt?: string;
 }
 
 export type TreasuryVoucherType = 'receipt' | 'payment';
@@ -599,6 +684,13 @@ export interface TreasuryVoucher {
   trackingCode?: string;
   description: string;
   createdBy: string;
+  branchId?: string;
+  sqlDocNumber?: string;
+  syncStatus?: SqlSyncStatus;
+  isHidden?: boolean;
+  hiddenReason?: string;
+  hiddenBy?: string;
+  hiddenAt?: string;
 }
 
 export interface FestivalCampaign {
@@ -648,9 +740,26 @@ export interface SystemUser {
   fullName: string;
   username: string;
   role: UserRole;
+  /** Legacy migration seed only — cleared after salted hashing into pinHash/passwordHash */
   pinCode: string;
+  passwordHash?: string;
+  passwordSalt?: string;
+  pinHash?: string;
+  pinSalt?: string;
   active: boolean;
   permissions: UserPermissions;
+  createdAt?: string;
+  lastLoginAt?: string;
+}
+
+export interface AuthSession {
+  token: string;
+  userId: string;
+  username: string;
+  fullName: string;
+  role: UserRole;
+  loginMethod: 'password' | 'pin' | 'registration';
+  loggedInAt: string;
 }
 
 export type VoidRequestStatus = 'pending' | 'approved' | 'rejected';
@@ -714,6 +823,192 @@ export interface CourierSettlement {
   createdBy: string;
 }
 
+export type ChequeType = 'receivable' | 'payable';
+export type ChequeStatus = 'pending' | 'deposited' | 'cleared' | 'bounced' | 'returned';
+
+export interface ChequeRecord {
+  id: string;
+  chequeNumber: string;
+  sayadiId: string;
+  type: ChequeType;
+  bankName: string;
+  branchName: string;
+  partyName: string;
+  issueDate: string;
+  dueDate: string;
+  amount: number;
+  accountCode: string; // Bank account code (e.g. 102, 1021)
+  branchId?: string;
+  status: ChequeStatus;
+  description?: string;
+  createdAt: string;
+}
+
+export type PrintTemplateDocType =
+  | 'sale_invoice'
+  | 'kitchen_ticket'
+  | 'warehouse_voucher'
+  | 'journal_entry'
+  | 'treasury_voucher'
+  | 'tax_invoice';
+
+export type PrintPaperSize = '80mm' | '58mm' | 'A5' | 'A4';
+
+export interface PrintTemplate {
+  id: string;
+  name: string;
+  docType: PrintTemplateDocType;
+  paperSize: PrintPaperSize;
+  isDefault: boolean;
+  headerTitle: string;
+  headerSubtitle: string;
+  footerText: string;
+  accentColor: string;
+  fontScale: 'sm' | 'md' | 'lg';
+  showLogo: boolean;
+  showBranchInfo: boolean;
+  showTaxBlock: boolean;
+  showQr: boolean;
+  showDiscount: boolean;
+  showSignatures: boolean;
+  signatureLabels: [string, string];
+  borderedTable: boolean;
+  stripedRows: boolean;
+  updatedAt: string;
+}
+
+export type WorkbenchDocKind =
+  | 'journal_entry'
+  | 'order'
+  | 'treasury_voucher'
+  | 'warehouse_doc'
+  | 'purchase_order'
+  | 'tax_invoice';
+
+export interface AuditDatabaseProfile {
+  id: string;
+  name: string;
+  code: string;
+  fiscalYear: string;
+  branchId?: string;
+  description?: string;
+  storageKey: string;
+  createdAt: string;
+}
+
+export type AuditSyncScope = 'all' | 'visible_only' | 'hidden_only';
+
+export interface AuditSyncRule {
+  id: string;
+  name: string;
+  active: boolean;
+  targetDbId: string;
+  docKinds: WorkbenchDocKind[];
+  mode: 'copy' | 'move';
+  scope: AuditSyncScope;
+  branchId?: string;
+  minAmount?: number;
+  autoOnCreate: boolean;
+  lastRunAt?: string;
+  lastSyncedCount?: number;
+  createdAt: string;
+}
+
+export interface AuditTransferRecord {
+  id: string;
+  transferredAt: string;
+  targetDbId: string;
+  targetDbName: string;
+  docKind: WorkbenchDocKind;
+  docCount: number;
+  totalAmount: number;
+  actorName: string;
+  mode: 'copy' | 'move';
+  direction?: 'push' | 'pull';
+  isAutomatic?: boolean;
+  ruleId?: string;
+  ruleName?: string;
+  note?: string;
+}
+
+export interface AuditDatabasePayload {
+  profile: AuditDatabaseProfile;
+  journalEntries: JournalEntry[];
+  orders: Order[];
+  treasuryVouchers: TreasuryVoucher[];
+  warehouseDocs: WarehouseDocument[];
+  purchaseOrders: PurchaseOrder[];
+  taxInvoices: TaxInvoice[];
+  updatedAt: string;
+}
+
+export type SqlSyncStatus = 'queued_offline' | 'sending' | 'committed' | 'failed';
+
+export type SyncOperationKind =
+  | 'order'
+  | 'table_settlement'
+  | 'journal_entry'
+  | 'warehouse_doc'
+  | 'purchase_order'
+  | 'treasury_voucher'
+  | 'tax_invoice'
+  | 'sales_return'
+  | 'purchase_return'
+  | 'tax_amendment'
+  | 'voucher_amendment'
+  | 'courier_settlement';
+
+export interface SyncQueueItem {
+  clientOpId: string;
+  kind: SyncOperationKind;
+  docId: string;
+  docNumber: string;
+  amount: number;
+  summary: string;
+  branchId?: string;
+  status: SqlSyncStatus;
+  attempts: number;
+  createdAt: string;
+  lastAttemptAt?: string;
+  committedAt?: string;
+  sqlDocNumber?: string;
+  errorMessage?: string;
+}
+
+export type ReturnDocType = 'sales_return' | 'purchase_return';
+
+export interface ReturnLineItem {
+  itemId: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  total: number;
+  unit?: string;
+}
+
+export interface ReturnDocument {
+  id: string;
+  returnNumber: string;
+  type: ReturnDocType;
+  date: string;
+  createdAt: string;
+  originalDocId: string;
+  originalDocNumber: string;
+  partyName: string;
+  reason: string;
+  lines: ReturnLineItem[];
+  subtotal: number;
+  taxAmount: number;
+  totalAmount: number;
+  journalEntryId?: string;
+  warehouseDocId?: string;
+  taxInvoiceId?: string;
+  branchId?: string;
+  createdBy: string;
+  sqlDocNumber?: string;
+  syncStatus?: SqlSyncStatus;
+}
+
 export interface RestaurantDatabase {
   version: number;
   settings: RestaurantSettings;
@@ -734,6 +1029,7 @@ export interface RestaurantDatabase {
   accounts: Account[];
   journalEntries: JournalEntry[];
   treasuryVouchers: TreasuryVoucher[];
+  cheques: ChequeRecord[];
   taxInvoices: TaxInvoice[];
   taxPurchases: TaxPurchase[];
   waiters: WaiterProfile[];
@@ -751,4 +1047,10 @@ export interface RestaurantDatabase {
   auditLogs: AuditLogEntry[];
   couriers: Courier[];
   courierSettlements: CourierSettlement[];
+  printTemplates: PrintTemplate[];
+  auditDatabases: AuditDatabaseProfile[];
+  auditTransfers: AuditTransferRecord[];
+  auditSyncRules: AuditSyncRule[];
+  presetFoodNotes: string[];
+  returns: ReturnDocument[];
 }

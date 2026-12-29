@@ -5,11 +5,13 @@ import {
   CheckCircle2,
   Edit3,
   Plus,
+  Printer,
   ShoppingCart,
   Trash2,
   Warehouse as WarehouseIcon,
   X,
 } from 'lucide-react';
+import { DocumentLayoutModal } from './DocumentLayoutModal';
 import { useRestaurant } from '../context/RestaurantContext';
 import type {
   Branch,
@@ -37,6 +39,7 @@ interface DraftLine {
 export function ProcurementWarehouseView() {
   const {
     db,
+    activeBranchId,
     createPurchaseOrder,
     receivePurchaseOrder,
     createWarehouseDocument,
@@ -47,6 +50,7 @@ export function ProcurementWarehouseView() {
 
   const [tab, setTab] = useState<TabId>('procurement');
   const [docTypeFilter, setDocTypeFilter] = useState<'all' | WarehouseDocType>('all');
+  const [layoutDoc, setLayoutDoc] = useState<{ kind: 'warehouse_doc' | 'purchase_order'; id: string; mode: 'view' | 'edit' } | null>(null);
 
   // Purchase Order Modal
   const [poModalOpen, setPoModalOpen] = useState(false);
@@ -123,8 +127,12 @@ export function ProcurementWarehouseView() {
   }, [db.purchaseOrders, db.warehouseDocs, db.branches, db.warehouses]);
 
   const filteredDocs = useMemo(() => {
-    return db.warehouseDocs.filter((d) => (docTypeFilter === 'all' ? true : d.type === docTypeFilter));
-  }, [db.warehouseDocs, docTypeFilter]);
+    return db.warehouseDocs.filter((d) => {
+      if (d.isHidden) return false;
+      if (activeBranchId !== 'all' && d.branchId !== activeBranchId) return false;
+      return docTypeFilter === 'all' ? true : d.type === docTypeFilter;
+    });
+  }, [db.warehouseDocs, docTypeFilter, activeBranchId]);
 
   const toEnrichedLines = (drafts: DraftLine[]): WarehouseDocLine[] => {
     const out: WarehouseDocLine[] = [];
@@ -600,12 +608,13 @@ export function ProcurementWarehouseView() {
                   <th className="py-3 px-4 font-semibold">اقلام</th>
                   <th className="py-3 px-4 font-semibold">شرح / علت</th>
                   <th className="py-3 px-4 font-semibold">ارزش ریالی</th>
+                  <th className="py-3 px-4 font-semibold text-center">چاپ / ویرایش</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredDocs.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-10 text-center text-slate-400">
+                    <td colSpan={7} className="py-10 text-center text-slate-400">
                       سندی مطابق فیلتر یافت نشد.
                     </td>
                   </tr>
@@ -641,6 +650,24 @@ export function ProcurementWarehouseView() {
                       <td className="py-3 px-4 text-slate-600">{d.reason}</td>
                       <td className="py-3 px-4 font-bold text-slate-900 tabular-nums whitespace-nowrap">
                         {formatToman(d.totalValue)}
+                      </td>
+                      <td className="py-3 px-4 text-center whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            onClick={() => setLayoutDoc({ kind: 'warehouse_doc', id: d.id, mode: 'view' })}
+                            className="h-7 px-2 text-[11px] font-semibold bg-white border border-slate-200 rounded-md hover:bg-slate-100 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Printer className="w-3 h-3" />
+                            چاپ
+                          </button>
+                          <button
+                            onClick={() => setLayoutDoc({ kind: 'warehouse_doc', id: d.id, mode: 'edit' })}
+                            className="h-7 w-7 inline-flex items-center justify-center bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                            title="ویرایش مشخصات"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -1017,6 +1044,15 @@ export function ProcurementWarehouseView() {
             </div>
           </form>
         </div>
+      )}
+
+      {layoutDoc && (
+        <DocumentLayoutModal
+          docKind={layoutDoc.kind}
+          docId={layoutDoc.id}
+          initialMode={layoutDoc.mode}
+          onClose={() => setLayoutDoc(null)}
+        />
       )}
     </div>
   );
